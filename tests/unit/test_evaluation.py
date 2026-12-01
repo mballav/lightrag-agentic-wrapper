@@ -100,6 +100,67 @@ def test_loaders_normalize_the_three_datasets(tmp_path: Path):
     assert musique_rows[0].supporting[0].text == "The capital is Paris."
 
 
+def test_morehopqa_uses_the_verified_question_and_supporting_titles(tmp_path: Path):
+    path = _write(
+        tmp_path / "morehopqa.json",
+        [
+            {
+                "_id": "abc_12",
+                "question": "How many letters are in the director's first name?",
+                "answer": "6",
+                "reasoning_type": "Commonsense, Arithmetic",
+                "question_decomposition": [
+                    {"paragraph_support_title": "Kam Heskin"},
+                    {"paragraph_support_title": "The Prince and Me"},
+                ],
+                "context": [
+                    ["The Prince and Me", ["The Prince and Me is directed by Martha Coolidge."]],
+                    ["Kam Heskin", ["Kam Heskin plays Paige Morgan."]],
+                    ["Unrelated", ["This page is a distractor."]],
+                ],
+            }
+        ],
+    )
+    row = load_dataset("morehopqa", path)[0]
+    assert row.id == "abc_12"
+    assert row.reference_answer == "6"
+    assert row.category == "Commonsense, Arithmetic"
+    assert [item.title for item in row.documents] == ["The Prince and Me", "Kam Heskin", "Unrelated"]
+    assert [item.title for item in row.supporting] == ["The Prince and Me", "Kam Heskin"]
+    assert "Martha Coolidge" in row.documents[0].text
+
+
+def test_fanoutqa_reads_decomposition_evidence_and_a_page_sidecar(tmp_path: Path):
+    path = _write(
+        tmp_path / "fanoutqa_dev.json",
+        [
+            {
+                "id": "q1",
+                "question": "What is the batting hand of each of the first five picks?",
+                "answer": {"Pat Burrell": "Right", "Mark Mulder": "Left"},
+                "categories": ["Sports", "Statistics"],
+                "decomposition": [
+                    {
+                        "evidence": {"pageid": 1, "title": "1998 Major League Baseball draft", "text": "The first pick was Pat Burrell."},
+                        "decomposition": [],
+                    },
+                    {
+                        "evidence": {"pageid": 2, "title": "Pat Burrell"},
+                        "decomposition": [],
+                    },
+                ],
+            }
+        ],
+    )
+    _write(tmp_path / "fanoutqa_pages.json", {"2": {"title": "Pat Burrell", "text": "Pat Burrell bats right-handed."}})
+    row = load_dataset("fanoutqa", path)[0]
+    assert row.id == "q1"
+    assert row.category == "Sports, Statistics"
+    assert row.reference_answer == "Pat Burrell: Right; Mark Mulder: Left"
+    assert [item.title for item in row.documents] == ["1998 Major League Baseball draft", "Pat Burrell"]
+    assert row.documents[1].text == "Pat Burrell bats right-handed."
+
+
 def test_sampling_is_stable_for_a_seed():
     questions = [
         EvalQuestion(str(index), f"Q{index}", "a", "finance" if index % 2 == 0 else "law", (), ())
@@ -267,6 +328,23 @@ def test_overall_winner_is_accepted_as_overall():
     parsed = parse_judgment(raw, agentic_first=True)
     assert parsed is not None
     assert parsed.criteria["Overall"].winner == "answer 1"
+
+
+def test_judge_prompt_uses_the_lightrag_evaluation_text():
+    from lightrag_wrapper.evaluation.judge import (
+        JUDGE_SYSTEM_PROMPT,
+        JUDGE_SYSTEM_PROMPT_WITH_TIE,
+        render_judge_prompt,
+    )
+
+    assert "---Role---" in JUDGE_SYSTEM_PROMPT
+    assert "Tie" in JUDGE_SYSTEM_PROMPT_WITH_TIE
+    prompt = render_judge_prompt("What is the fee?", "native answer", "assembled answer")
+    assert "What is the fee?" in prompt
+    assert "**Answer 1:**\nnative answer" in prompt
+    assert "**Answer 2:**\nassembled answer" in prompt
+    assert '"Overall Winner"' in prompt
+    assert "either Answer 1 or Answer 2" in prompt
 
 
 def test_prices_skip_incomplete_entries(tmp_path: Path):

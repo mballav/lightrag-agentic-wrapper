@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,6 +15,7 @@ from lightrag_wrapper.llm.service import (
     _import_litellm,
     _is_retryable,
     _status_code,
+    close_llm_clients,
     get_llm_service,
     resolve_litellm_model,
 )
@@ -417,3 +419,14 @@ def test_prepare_kwargs_embedding_binding():
     chat = svc._prepare_kwargs("acompletion", {})
     assert chat["model"] == "ollama/chat"
     assert chat["api_key"] == "k"
+
+
+async def test_close_llm_clients_closes_cached_pools(monkeypatch):
+    closed: list[str] = []
+
+    async def close() -> None:
+        closed.append("closed")
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(close_litellm_async_clients=close))
+    await close_llm_clients()
+    assert closed == ["closed"]

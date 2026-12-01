@@ -102,6 +102,7 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
             self._llm = None
             return
         try:
+            await _shutdown_lightrag_workers(self._rag)
             await self._rag.finalize_storages()
         finally:
             self._rag = None
@@ -320,6 +321,30 @@ async def _status_counts(doc_status: Any) -> dict[str, int]:
         logger.warning("Embedded document status counts failed", exc_info=True)
         return {}
     return coerce_status_counts(raw)
+
+
+async def _shutdown_lightrag_workers(rag: Any) -> None:
+    """Stop LightRAG's long-lived worker tasks before the process exits.
+
+    Cancelling those tasks does not make them finish: a worker that is inside
+    a model call handles the cancellation and keeps looping. Closing their
+    queues lets the evaluation process exit after the storages are finalized.
+    """
+    states = getattr(rag, "_role_llm_states", None)
+    if isinstance(states, dict):
+        for state in states.values():
+            await _shutdown_worker_queue(getattr(state, "wrapped", None))
+    await _shutdown_worker_queue(getattr(rag, "embedding_func", None))
+    await _shutdown_worker_queue(getattr(rag, "rerank_model_func", None))
+
+
+async def _shutdown_worker_queue(func: Any) -> None:
+    shutdown = getattr(func, "shutdown", None)
+    if shutdown is None:
+        shutdown = getattr(getattr(func, "func", None), "shutdown", None)
+    if not callable(shutdown):
+        return
+    await shutdown(graceful=False)
 
 
 def _export_storage_env(config: LightRAGConfig) -> None:

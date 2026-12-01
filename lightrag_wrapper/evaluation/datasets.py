@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
 
-DATASETS = frozenset({"dragonball", "hotpotqa", "musique"})
+DATASETS = frozenset({"dragonball", "fanoutqa", "hotpotqa", "morehopqa", "musique"})
 
 _DRAGONBALL_QUERIES = (
     "https://raw.githubusercontent.com/OpenBMB/RAGEval/main/dragonball_dataset/dragonball_queries.jsonl"
@@ -49,6 +49,10 @@ def load_dataset(name: str, path: str | Path) -> list[EvalQuestion]:
         return _load_dragonball(payload)
     if key == "hotpotqa":
         return _load_hotpotqa(payload)
+    if key == "morehopqa":
+        return _load_morehopqa(payload)
+    if key == "fanoutqa":
+        return _load_fanoutqa(payload, Path(path))
     return _load_musique(payload)
 
 
@@ -238,6 +242,112 @@ def _load_musique(payload: Any) -> list[EvalQuestion]:
             )
         )
     return [item for item in questions if item.question]
+
+
+def _load_morehopqa(payload: Any) -> list[EvalQuestion]:
+    """Human-verified MoreHopQA rows. Context uses HotpotQA's title-and-sentences shape."""
+    questions: list[EvalQuestion] = []
+    for index, row in enumerate(_rows(payload), start=1):
+        documents = _hotpot_passages(row.get("context"))
+        titles = {
+            _text(item.get("paragraph_support_title"))
+            for item in row.get("question_decomposition") or []
+            if isinstance(item, dict)
+        }
+        titles.discard("")
+        supporting = tuple(item for item in documents if item.title in titles) or documents
+        questions.append(
+            EvalQuestion(
+                id=_text(row.get("_id") or row.get("id")) or str(index),
+                question=_text(row.get("question")),
+                reference_answer=_answer(row),
+                category=_text(row.get("reasoning_type")) or None,
+                supporting=supporting,
+                documents=documents,
+            )
+        )
+    return [item for item in questions if item.question]
+
+
+def _load_fanoutqa(payload: Any, path: Path) -> list[EvalQuestion]:
+    """Dev questions. Evidence text comes from the row or from fanoutqa_pages.json beside the file."""
+    pages = _fanout_pages(path.parent / "fanoutqa_pages.json")
+    questions: list[EvalQuestion] = []
+    for index, row in enumerate(_rows(payload), start=1):
+        documents = _fanout_passages(row.get("decomposition"), pages)
+        category = ", ".join(_text(item) for item in row.get("categories") or [] if _text(item)) or None
+        questions.append(
+            EvalQuestion(
+                id=_text(row.get("id")) or str(index),
+                question=_text(row.get("question")),
+                reference_answer=_fanout_answer(row.get("answer")),
+                category=category,
+                supporting=documents,
+                documents=documents,
+            )
+        )
+    return [item for item in questions if item.question]
+
+
+def _fanout_pages(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        return {}
+    pages: dict[str, str] = {}
+    for key, value in payload.items():
+        if isinstance(value, str):
+            text = value.strip()
+        elif isinstance(value, dict):
+            text = _text(value.get("text"))
+        else:
+            continue
+        if text:
+            pages[str(key)] = text
+    return pages
+
+
+def _fanout_passages(decomposition: Any, pages: dict[str, str]) -> tuple[Passage, ...]:
+    found: list[dict[str, Any]] = []
+    _fanout_evidence(decomposition, found)
+    passages: list[Passage] = []
+    seen: set[str] = set()
+    for evidence in found:
+        title = _text(evidence.get("title"))
+        key = _fanout_page_key(evidence)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        text = _text(evidence.get("text")) or pages.get(key, "") or pages.get(title, "")
+        if title and text:
+            passages.append(Passage(title=title, text=text))
+    return tuple(passages)
+
+
+def _fanout_page_key(evidence: dict[str, Any]) -> str:
+    page_id = evidence.get("pageid")
+    if isinstance(page_id, int) or (isinstance(page_id, str) and page_id.isdigit()):
+        return str(page_id)
+    return _text(evidence.get("title"))
+
+
+def _fanout_evidence(nodes: Any, found: list[dict[str, Any]]) -> None:
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        evidence = node.get("evidence")
+        if isinstance(evidence, dict):
+            found.append(evidence)
+        _fanout_evidence(node.get("decomposition"), found)
+
+
+def _fanout_answer(value: Any) -> str:
+    if isinstance(value, dict):
+        return "; ".join(f"{_text(key)}: {_fanout_answer(item)}" for key, item in value.items())
+    if isinstance(value, list):
+        return "; ".join(_fanout_answer(item) for item in value if _fanout_answer(item))
+    return _text(value)
 
 
 def _question(

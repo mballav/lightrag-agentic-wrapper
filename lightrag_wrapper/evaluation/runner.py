@@ -23,7 +23,7 @@ from lightrag_wrapper.evaluation.judge import (
 )
 from lightrag_wrapper.evaluation.metrics import question_documents
 from lightrag_wrapper.exceptions import LightRAGAdapterError, LLMServiceError
-from lightrag_wrapper.llm.service import LLMService
+from lightrag_wrapper.llm.service import LLMService, close_llm_clients
 from lightrag_wrapper.llm.usage import TokenUsage, begin_token_usage, take_token_usage
 from lightrag_wrapper.models import QueryMode, QueryResult
 from lightrag_wrapper.query_decomposer import QueryDecomposer
@@ -31,6 +31,10 @@ from lightrag_wrapper.query_decomposer.plan_cache import open_plan_cache
 from lightrag_wrapper.query_executor import PlanExecutor
 from lightrag_wrapper.query_timing import QueryTiming
 from lightrag_wrapper.router import QueryModeRouter
+from lightrag_wrapper.log import get_logger
+
+
+logger = get_logger(__name__)
 
 _retrieval_count: ContextVar[list[int] | None] = ContextVar("eval_retrieval_count", default=None)
 
@@ -109,6 +113,7 @@ async def ingest_questions(questions: list[EvalQuestion], *, config: LightRAGCon
         return await _ingest_questions(adapter, questions)
     finally:
         await adapter.aclose()
+        await close_llm_clients()
 
 
 async def compare_questions(
@@ -163,12 +168,23 @@ async def compare_questions(
 
         results: list[QuestionComparison] = []
         for repeat_index in range(1, repeats + 1):
-            batch = await asyncio.gather(*[_one(question, repeat_index) for question in questions])
+            pending = [
+                asyncio.create_task(_one(question, repeat_index)) for question in questions
+            ]
+            try:
+                batch = await asyncio.gather(*pending)
+            finally:
+                unfinished = [task for task in pending if not task.done()]
+                for task in unfinished:
+                    task.cancel()
+                if unfinished:
+                    await asyncio.gather(*unfinished, return_exceptions=True)
             results.extend(batch)
         return results
     finally:
         await adapter.aclose()
         await plan_cache.aclose()
+        await close_llm_clients()
 
 
 async def compare_question(
@@ -408,6 +424,7 @@ async def _ingest_questions(adapter: Any, questions: list[EvalQuestion]) -> None
             title = passage.title or f"{question.id}-{index}"
             sources.append(title)
     if texts:
+        print(f"\n\nIngesting {len(texts)} passages for question {question.id}\n\n")
         await adapter.ingest_texts(texts, sources=sources, wait=True)
     return len(texts)
 

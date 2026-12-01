@@ -17,6 +17,7 @@ from lightrag_wrapper.evaluation.datasets import (
 from lightrag_wrapper.evaluation.pricing import DEFAULT_PRICES_PATH, load_prices
 from lightrag_wrapper.evaluation.report import write_run
 from lightrag_wrapper.evaluation.runner import compare_questions, ingest_questions, load_isolated_config
+from lightrag_wrapper.llm.service import close_llm_clients
 from lightrag_wrapper.log import configure_logging
 from lightrag_wrapper.models import QueryMode
 from lightrag_wrapper.query_timing import times_log_path
@@ -77,6 +78,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _main(args: argparse.Namespace) -> None:
+    try:
+        await _run(args)
+    finally:
+        await close_llm_clients()
+
+
+async def _run(args: argparse.Namespace) -> None:
     data_path = await _dataset_path(args.dataset, args.data)
     loaded = load_dataset(args.dataset, data_path)
     requested = parse_question_ids(args.question_id)

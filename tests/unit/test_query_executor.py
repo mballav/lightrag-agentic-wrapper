@@ -670,6 +670,69 @@ async def test_a_failed_retrieval_is_still_named_in_the_timing_log(tmp_path):
     assert "synthesize:" not in text
 
 
+def test_format_reason_parents_includes_ancestors():
+    from lightrag_wrapper.query_executor.executor import NodeArtifact, _format_reason_parents
+
+    grandparent = NodeArtifact(
+        node_id=1,
+        node_type="retrieve",
+        subquery="which state contains the prison",
+        output="Georgia",
+        references=[],
+        is_result_node=False,
+    )
+    parent = NodeArtifact(
+        node_id=2,
+        node_type="reason",
+        subquery="which city is most populous",
+        output="Atlanta",
+        references=[],
+        is_result_node=False,
+        parents=[grandparent],
+    )
+    shared = NodeArtifact(
+        node_id=3,
+        node_type="retrieve",
+        subquery="which county contains the city",
+        output="Fulton County",
+        references=[],
+        is_result_node=False,
+        parents=[grandparent],
+    )
+    text = _format_reason_parents([parent, shared])
+    assert text.index("Node 2") < text.index("Node 1") < text.index("Node 3")
+    assert text.count("Node 1") == 1
+    assert "Georgia" in text
+    assert "Atlanta" in text
+    assert "Fulton County" in text
+
+
+def test_answer_context_recursive_includes_each_ancestor_once():
+    from lightrag_wrapper.query_executor.executor import NodeArtifact, _answer_context_recursive
+
+    grandparent = NodeArtifact(
+        node_id=1,
+        node_type="retrieve",
+        subquery="which state",
+        output="Georgia",
+        references=[],
+        is_result_node=False,
+    )
+    parent = NodeArtifact(
+        node_id=2,
+        node_type="reason",
+        subquery="which city",
+        output="Atlanta",
+        references=[],
+        is_result_node=False,
+        parents=[grandparent],
+    )
+    text = _answer_context_recursive([parent, grandparent])
+    assert text.count("Atlanta") == 1
+    assert text.count("Georgia") == 1
+    assert text.index("Atlanta") < text.index("Georgia")
+
+
 def test_answer_context_keeps_parent_knowledge_graph():
     from lightrag_wrapper.query_executor.executor import NodeArtifact, _answer_context
 
@@ -696,6 +759,7 @@ def test_answer_context_keeps_parent_knowledge_graph():
         is_result_node=False,
     )
     context = _answer_context([parent])
+    assert context.startswith("Parent outputs:")
     assert "Knowledge Graph Data (Entity):" in context
     assert "Pakistan Editor of Aman ki Asha" in context
     assert "Knowledge Graph Data (Relationship):" in context
@@ -720,5 +784,6 @@ def test_answer_context_without_passages_keeps_the_parent_output_once():
         is_result_node=False,
     )
     context = _answer_context([parent])
+    assert context.startswith("Parent outputs:")
     assert context.count("Knowledge Graph Data (Entity):") == 1
     assert '{"entity": "Daily Jang"}' in context

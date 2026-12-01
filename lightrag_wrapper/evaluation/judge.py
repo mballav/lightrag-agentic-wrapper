@@ -1,4 +1,4 @@
-"""Pairwise answer comparison using LightRAG's three criteria."""
+"""Pairwise answer comparison using LightRAG's evaluation prompt."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 
 CRITERIA = ("Comprehensiveness", "Diversity", "Empowerment", "Overall")
 
-JUDGE_SYSTEM_PROMPT = """
+JUDGE_SYSTEM_PROMPT_WITH_TIE = """
 You compare two answers to the same question. You do not know which system wrote either answer.
 
 Score each criterion independently, then choose an overall winner.
@@ -29,6 +29,13 @@ Return one JSON object and nothing else:
   "Empowerment": {"Winner": "Answer 1 | Answer 2 | Tie", "Explanation": "..."},
   "Overall": {"Winner": "Answer 1 | Answer 2 | Tie", "Explanation": "..."}
 }
+"""
+
+# System message from HKUDS/LightRAG reproduce/batch_eval.py. The criteria,
+# question, answers, and JSON schema are in the user message.
+JUDGE_SYSTEM_PROMPT = """
+---Role---
+You are an expert tasked with evaluating two answers to the same question based on three criteria: **Comprehensiveness**, **Diversity**, and **Empowerment**.
 """
 
 
@@ -57,12 +64,50 @@ class CombinedJudgment:
 
 
 def render_judge_prompt(question: str, answer_1: str, answer_2: str) -> str:
-    """User message for one presentation order."""
-    return (
-        f"Question:\n{question}\n\n"
-        f"Answer 1:\n{answer_1}\n\n"
-        f"Answer 2:\n{answer_2}"
-    )
+    """User message from LightRAG's batch evaluation, for one presentation order."""
+    return f"""
+You will evaluate two answers to the same question based on three criteria: **Comprehensiveness**, **Diversity**, and **Empowerment**.
+
+- **Comprehensiveness**: How much detail does the answer provide to cover all aspects and details of the question?
+- **Diversity**: How varied and rich is the answer in providing different perspectives and insights on the question?
+- **Empowerment**: How well does the answer help the reader understand and make informed judgments about the topic?
+
+For each criterion, choose the better answer (either Answer 1 or Answer 2) and explain why. Then, select an overall winner based on these three categories.
+
+Here is the question:
+{question}
+
+Here are the two answers:
+
+**Answer 1:**
+{answer_1}
+
+**Answer 2:**
+{answer_2}
+
+Evaluate both answers using the three criteria listed above and provide detailed explanations for each criterion.
+
+Output your evaluation in the following JSON format:
+
+{{
+    "Comprehensiveness": {{
+        "Winner": "[Answer 1 or Answer 2]",
+        "Explanation": "[Provide explanation here]"
+    }},
+    "Diversity": {{
+        "Winner": "[Answer 1 or Answer 2]",
+        "Explanation": "[Provide explanation here]"
+    }},
+    "Empowerment": {{
+        "Winner": "[Answer 1 or Answer 2]",
+        "Explanation": "[Provide explanation here]"
+    }},
+    "Overall Winner": {{
+        "Winner": "[Answer 1 or Answer 2]",
+        "Explanation": "[Summarize why this answer is the overall winner based on the three criteria]"
+    }}
+}}
+"""
 
 
 def parse_judgment(raw: str, *, agentic_first: bool) -> Judgment | None:

@@ -232,7 +232,7 @@ licenses/*
 data/**
 data
 scratchpad
-scatchpad/anthropic_litellm_models
+scatchpad/**
 benchmark/
 benchmark
 

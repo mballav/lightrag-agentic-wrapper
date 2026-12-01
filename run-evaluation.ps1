@@ -6,21 +6,37 @@ $env:MILVUS_URI = "http://127.0.0.1:19530"
 $env:LOG_LEVEL = "INFO"
 $env:PYTHONUNBUFFERED = "1"
 
+##################################################################
+# FanOutQA
+##################################################################
+
+# .\.venv\Scripts\python.exe -u -m lightrag_wrapper.evaluation `
+#     --dataset fanoutqa `
+#     --data data/eval/datasets/fanoutqa_dev.json `
+#     --limit 1 `
+#     --seed 0 `
+#     --repeat 1 `
+#     --workspace fanoutqa `
+#     --working-dir data/eval/fanoutqa/rag_storage `
+#     --disable-rerank `
+#     --ingest-only
+
 
 ##################################################################
 # HotpotQA
 ##################################################################
 
 .\.venv\Scripts\python.exe -u -m lightrag_wrapper.evaluation `
-    --dataset hotpotqa `
-    --data data/eval/datasets/hotpot_dev_distractor_v1.json `
-    --limit 100 `
+    --dataset morehopqa `
+    --data data/eval/datasets/morehopqa_verified.json `
+    --limit 10 `
     --seed 0 `
     --repeat 1 `
-    --workspace hotpotqa `
-    --working-dir data/eval/hotpotqa/rag_storage `
-    --disable-rerank `
-    --ingest-only
+    --workspace morehopqa `
+    --working-dir data/eval/morehopqa/rag_storage `
+    --disable-rerank
+    # --question-id 78c31f420bb011ebab90acde48001122_18
+    # --ingest-only
 
 ##################################################################
 # Musique

@@ -9,6 +9,9 @@ error wrapping behave the same regardless of request type.
 
 from __future__ import annotations
 
+import asyncio
+import gc
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 
@@ -101,6 +104,26 @@ _RETRYABLE_TYPE_NAMES = frozenset(
         "TimeoutError",
     }
 )
+
+
+async def close_llm_clients() -> None:
+    """Close LiteLLM's cached HTTP clients while this event loop is still running.
+
+    The clients keep TLS connections open for the whole process. On Windows,
+    destroying those connections after ``asyncio.run`` has closed the loop
+    logs ``Fatal error on SSL transport``.
+    """
+    litellm = sys.modules.get("litellm")
+    if litellm is None:
+        return
+    closer = getattr(litellm, "close_litellm_async_clients", None)
+    if callable(closer):
+        await closer()
+    # The clients form reference cycles, so a collection is what actually
+    # drops the sockets. Do that before the loop closes, then let the
+    # scheduled TLS shutdown writes finish.
+    gc.collect()
+    await asyncio.sleep(0)
 
 
 def _import_litellm() -> Any:

@@ -136,6 +136,31 @@ async def test_initialize_ingest_and_query(tmp_path, patched_lightrag, document_
     assert adapter._rag is None
 
 
+async def test_aclose_stops_worker_queues_before_finalizing_storages():
+    from types import SimpleNamespace
+
+    order: list[str] = []
+
+    class _Queue:
+        async def shutdown(self, graceful: bool = True) -> None:
+            order.append(f"shutdown {graceful}")
+
+    class _Rag:
+        def __init__(self) -> None:
+            self._role_llm_states = {"keyword": SimpleNamespace(wrapped=_Queue())}
+            self.embedding_func = SimpleNamespace(func=_Queue())
+            self.rerank_model_func = None
+
+        async def finalize_storages(self) -> None:
+            order.append("finalize")
+
+    adapter = EmbeddedLightRAGAdapter(make_config())
+    adapter._rag = _Rag()
+    await adapter.aclose()
+    assert order == ["shutdown False", "shutdown False", "finalize"]
+    assert adapter._rag is None
+
+
 async def test_ingest_suppresses_langfuse_for_the_insert(tmp_path, patched_lightrag):
     from lightrag_wrapper.tracing import langfuse_suppressed
 
