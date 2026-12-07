@@ -13,24 +13,34 @@ Agentic wrapper around [LightRAG](https://github.com/HKUDS/LightRAG). This first
 
 ## Configuration
 
-Each setting lives in one file. `APP_ENV=dev` (default) or `APP_ENV=prod` selects the set. `LightRAGConfig.from_env()` loads these three, and later files win:
+Each setting lives in one file. `APP_ENV=dev` (default) or `APP_ENV=prod` selects the set. `LLM_PROFILE=openai` or `gemini` selects the LLM overlay. `LightRAGConfig.from_env()` loads the base files with first-value-wins, then the selected profile overlays replace the LLM settings. Gemini is not supported inside embedded LightRAG; that profile sets `LIGHTRAG_MODE=server`.
 
 | File | What it owns |
 |---|---|
 | `env/stack/dev/` or `env/stack/prod/` | One credential file per data service. The wrapper and LightRAG server load `postgres.env`, `neo4j.env`, and `milvus.env`. `minio.env` is only for the Milvus and MinIO containers. |
-| `env/lightrag-config/.env.{APP_ENV}` | LLM, embedding, storage backends, host endpoints (`localhost`), parser, indexing, LightRAG server |
-| `env/wrapper/.env.{APP_ENV}` | Adapter mode, wrapper HTTP, ingest/query defaults, host filesystem paths |
+| `env/lightrag-config/.env.{APP_ENV}` | Embedding, storage backends, host endpoints (`localhost`), parser, indexing, LightRAG server |
+| `env/lightrag-config/.env.{APP_ENV}.{LLM_PROFILE}` | LLM binding, model, host, and key for that family |
+| `env/wrapper/.env.{APP_ENV}` | Adapter mode, wrapper HTTP, ingest/query defaults, host filesystem paths, `LLM_PROFILE` |
+| `env/wrapper/.env.{APP_ENV}.{LLM_PROFILE}` | Wrapper LLM models for that family. The Gemini file sets `LIGHTRAG_MODE=server` |
 
-Compose does not copy those values. On `app` and the prod `lightrag` service, `environment` only replaces hostnames and paths that differ inside the Docker network (`postgres`, `neo4j://neo4j:7687`, `http://milvus:19530`, `http://docling:5001`, `/app/data/...`). `${APP_PORT}` and the other `${...}` substitutions in the compose files are published host ports. They read a project `.env` or the shell, not these files.
+Compose does not copy those values. On `app` and the prod `lightrag` service, `environment` only replaces hostnames and paths that differ inside the Docker network (`postgres`, `neo4j://neo4j:7687`, `http://milvus:19530`, `http://docling:5001`, `/app/data/...`). `${APP_PORT}`, `${LLM_PROFILE}`, and the other `${...}` substitutions in the compose files read a project `.env` or the shell, not the split env files. Recreate the `lightrag` container after changing `LLM_PROFILE` so the server picks up the other family.
 
 ```
 env.example/
   stack/dev/    postgres.env  neo4j.env  milvus.env  minio.env
   stack/prod/   postgres.env  neo4j.env  milvus.env  minio.env
   lightrag-config/.env.dev
+  lightrag-config/.env.dev.openai
+  lightrag-config/.env.dev.gemini
   lightrag-config/.env.prod
+  lightrag-config/.env.prod.openai
+  lightrag-config/.env.prod.gemini
   wrapper/.env.dev
+  wrapper/.env.dev.openai
+  wrapper/.env.dev.gemini
   wrapper/.env.prod
+  wrapper/.env.prod.openai
+  wrapper/.env.prod.gemini
 ```
 
 Copy the templates into the gitignored `env/` tree, then fill in secrets:
@@ -104,7 +114,7 @@ curl -X POST http://127.0.0.1:8000/query -H "Content-Type: application/json" -d 
 
 ## Docker Compose
 
-**Dev** (`docker compose up --build`) runs the wrapper in `LIGHTRAG_MODE=embedded` (from `env/wrapper/.env.dev`) plus the LightRAG server, Postgres, Milvus, and Neo4j (Bloom). The server WebUI is at http://127.0.0.1:9621. Inside the dev network the wrapper reaches it at `http://lightrag:9621`. Set `LIGHTRAG_MODE=server` in `env/wrapper/.env.dev` to send wrapper traffic there instead of the in-process SDK.
+**Dev** (`docker compose up --build`) runs the LightRAG server, Postgres, Milvus, and Neo4j (Bloom). The server WebUI is at http://127.0.0.1:9621. `LLM_PROFILE` selects `env/lightrag-config/.env.dev.openai` or `.env.dev.gemini` for that container. The wrapper process reads `LIGHTRAG_MODE` from `env/wrapper/.env.dev`; the Gemini profile forces server mode.
 
 ```bash
 xcopy /E /I env.example env

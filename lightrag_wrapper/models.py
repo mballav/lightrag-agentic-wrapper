@@ -20,6 +20,7 @@ class QueryMode(str, Enum):
 
 
 class Reference(BaseModel):
+    index: int | None = None
     reference_id: str | None = None
     file_path: str | None = None
     content: list[str] | None = None

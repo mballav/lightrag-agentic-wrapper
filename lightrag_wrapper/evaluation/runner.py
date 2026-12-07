@@ -95,7 +95,7 @@ def isolated_config(
     ``None`` keeps the value already on ``base``.
     """
     update: dict[str, Any] = {
-        "lightrag_mode": "embedded",
+        "lightrag_mode": "server",
         "working_dir": str(working_dir),
         "workspace": workspace,
         "save_dag_visual": False,
@@ -252,7 +252,7 @@ async def run_agentic(
     async def _answer() -> QueryResult:
         plan = await decomposer.decompose(question.question, None, timing=timing)
         if plan is None:
-            mode = await router.route(question.question)
+            mode = QueryMode.MIX
             result = await executor._adapter.query(
                 question.question,
                 mode=mode,
@@ -271,6 +271,7 @@ async def run_agentic(
                 plan.nodes,
                 user_query=question.question,
                 timing=timing,
+                user_query_id=question.id,
             ):
                 if event.get("response"):
                     parts.append(str(event["response"]))
@@ -425,7 +426,7 @@ async def _ingest_questions(adapter: Any, questions: list[EvalQuestion]) -> None
             sources.append(title)
     if texts:
         print(f"\n\nIngesting {len(texts)} passages for question {question.id}\n\n")
-        await adapter.ingest_texts(texts, sources=sources, wait=True)
+        # await adapter.ingest_texts(texts, sources=sources, wait=True)
     return len(texts)
 
 

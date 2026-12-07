@@ -36,6 +36,7 @@ def test_resolve_model_and_retry_helpers():
     assert resolve_litellm_model("azure", "dep") == "azure/dep"
     assert resolve_litellm_model("azure_openai", "dep") == "azure/dep"
     assert resolve_litellm_model("ollama", "llama") == "ollama/llama"
+    assert resolve_litellm_model("gemini", "gemini-4-neon") == "gemini/gemini-4-neon"
     assert resolve_litellm_model("other", "vendor/model") == "vendor/model"
     assert resolve_litellm_model("custom", "plain") == "plain"
     with pytest.raises(LLMServiceError):
@@ -419,6 +420,82 @@ def test_prepare_kwargs_embedding_binding():
     chat = svc._prepare_kwargs("acompletion", {})
     assert chat["model"] == "ollama/chat"
     assert chat["api_key"] == "k"
+
+
+def test_high_end_model_uses_the_gemini_settings():
+    config = make_config(
+        gemini_llm_binding="gemini",
+        gemini_llm_binding_host="https://generativelanguage.googleapis.com",
+        gemini_llm_binding_api_key="gemini-key",
+        gemini_llm_model_high_end="gemini-4-neon",
+        gemini_llm_timeout=480,
+        gemini_max_async_llm=4,
+        llm_model_high_end="gpt-6.2-sol",
+        llm_profile="gemini",
+    )
+    svc = LLMService(config)
+    assert svc.model_high_end == "gemini/gemini-4-neon"
+    prepared = svc._prepare_kwargs(
+        "acompletion",
+        {"model": svc.model_high_end, "timeout": 180},
+    )
+    assert prepared["api_key"] == "gemini-key"
+    assert prepared["api_base"] == "https://generativelanguage.googleapis.com/v1beta"
+    assert prepared["timeout"] == 480
+    cheap = svc._prepare_kwargs("acompletion", {})
+    assert cheap["model"] == "openai/gpt-6-luna"
+    assert cheap["api_key"] == "test-key"
+    assert "thinking_level" not in cheap
+
+
+def test_openai_profile_high_end_uses_the_main_binding():
+    config = make_config(
+        llm_profile="openai",
+        llm_binding="openai",
+        llm_model_high_end="gpt-6.2-sol",
+        gemini_llm_binding_api_key="gemini-key",
+        gemini_llm_model_high_end="gemini-4-neon",
+    )
+    svc = LLMService(config)
+    assert svc.model_high_end == "openai/gpt-6.2-sol"
+    prepared = svc._prepare_kwargs(
+        "acompletion",
+        {"model": svc.model_high_end, "reasoning_effort": "high"},
+    )
+    assert prepared["api_key"] == "test-key"
+    assert prepared["api_base"] == "https://llm.example/v1"
+    assert "thinking_level" not in prepared
+    assert prepared["reasoning_effort"] == "high"
+
+
+def test_cheap_and_mid_tier_models_always_use_low_thinking():
+    config = make_config(
+        llm_binding="gemini",
+        llm_binding_host="https://generativelanguage.googleapis.com",
+        llm_model_cheap="gemini-4-hydrogen",
+        llm_model_mid_tier="gemini-4-hydrogen",
+        gemini_llm_model_high_end="gemini-4-neon",
+        llm_profile="gemini",
+    )
+    svc = LLMService(config)
+    cheap = svc._prepare_kwargs("acompletion", {"reasoning_effort": "none"})
+    assert cheap["model"] == "gemini/gemini-4-hydrogen"
+    assert cheap["api_base"] == "https://generativelanguage.googleapis.com/v1beta"
+    assert cheap["thinking_level"] == "low"
+    assert cheap["reasoning_effort"] == "none"
+    mid = svc._prepare_kwargs(
+        "acompletion",
+        {"model": svc.model_mid_tier, "reasoning_effort": "none"},
+    )
+    assert mid["api_base"] == "https://generativelanguage.googleapis.com/v1beta"
+    assert mid["thinking_level"] == "low"
+    assert mid["reasoning_effort"] == "none"
+    high = svc._prepare_kwargs(
+        "acompletion",
+        {"model": svc.model_high_end, "reasoning_effort": "high"},
+    )
+    assert "thinking_level" not in high
+    assert high["reasoning_effort"] == "high"
 
 
 async def test_close_llm_clients_closes_cached_pools(monkeypatch):

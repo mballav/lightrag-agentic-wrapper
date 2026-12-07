@@ -37,6 +37,28 @@ def _payload(**overrides):
     return json.dumps(body)
 
 
+def test_evaluation_to_dict_is_json_serializable():
+    evaluation = parse_evaluation(
+        _payload(
+            references=[
+                '[1]: Reference-ID("Product Launch Announcement"), File-path("product_launch_announcement.pdf")'
+            ]
+        ),
+        references=[
+            Reference(
+                reference_id="Product Launch Announcement",
+                file_path="product_launch_announcement.pdf",
+                content=["Product X launched on March 12, 2025."],
+            )
+        ],
+    )
+    assert evaluation is not None
+    encoded = json.dumps(evaluation.to_dict())
+    assert json.loads(encoded)["decision"] == "SUFFICIENT"
+    assert json.loads(encoded)["next_mode"] is None
+    assert json.loads(encoded)["references"][0]["reference_id"] == "Product Launch Announcement"
+
+
 def test_parse_evaluation_accepts_a_fenced_sufficient_decision():
     raw = "```json\n" + _payload() + "\n```"
     evaluation = parse_evaluation(raw)
@@ -45,6 +67,100 @@ def test_parse_evaluation_accepts_a_fenced_sufficient_decision():
     assert evaluation.next_mode is None
     assert evaluation.claims[0].status == "SUPPORTED"
     assert evaluation.claims[0].evidence_ids == ("E1",)
+
+
+def test_parse_evaluation_keeps_references_only_for_a_sufficient_decision():
+    sources = [
+        Reference(
+            reference_id="Product Launch Announcement",
+            file_path="product_launch_announcement.pdf",
+            content=["Product X officially launched on March 12, 2025.", "A second sentence."],
+        ),
+        Reference(
+            reference_id="Final Q2 Financial Statement",
+            file_path="final_q2_financial_statement.pdf",
+            content=["Q2 revenue was $13.1 million."],
+        ),
+    ]
+    covered = parse_evaluation(
+        _payload(
+            references=[
+                '[1]: Reference-ID("Product Launch Announcement"), File-path("product_launch_announcement.pdf")',
+                "not a reference",
+                '[2]: Reference-ID("Final Q2 Financial Statement"), File-path("final_q2_financial_statement.pdf")',
+            ]
+        ),
+        references=sources,
+    )
+    assert covered is not None
+    assert covered.references == (
+        Reference(
+            reference_id="Product Launch Announcement",
+            file_path="product_launch_announcement.pdf",
+            content=["Product X officially launched on March 12, 2025.", "A second sentence."],
+        ),
+        Reference(
+            reference_id="Final Q2 Financial Statement",
+            file_path="final_q2_financial_statement.pdf",
+            content=["Q2 revenue was $13.1 million."],
+        ),
+    )
+
+    missing_ids = parse_evaluation(
+        _payload(
+            references=[
+                "[1] Reference-ID(None), File-path(None)",
+                '[2] Reference-ID(None), File-path("notes.pdf")',
+            ]
+        ),
+        references=[
+            Reference(reference_id=None, file_path=None, content=["No passages mention it."]),
+            Reference(reference_id=None, file_path="notes.pdf", content=["A dated note."]),
+        ],
+    )
+    assert missing_ids is not None
+    assert missing_ids.references == (
+        Reference(reference_id=None, file_path=None, content=["No passages mention it."]),
+        Reference(reference_id=None, file_path="notes.pdf", content=["A dated note."]),
+    )
+
+    omitted = parse_evaluation(_payload())
+    assert omitted is not None
+    assert omitted.references == ()
+
+    retry = parse_evaluation(
+        _payload(
+            decision="RETRIEVE_MORE",
+            references=["E1"],
+            next_action={"type": "RETRIEVE_MORE", "purpose": "the gap", "mode": "hybrid"},
+        )
+    )
+    assert retry is not None
+    assert retry.decision == "RETRIEVE_MORE"
+    assert retry.references == ()
+
+    titled = parse_evaluation(
+        _payload(
+            references=[
+                '[1]: Reference-ID("1"), File-path("Richard Wingfield, 1st Viscount Powerscourt (third creation)"), Content("A biography.")'
+            ]
+        ),
+        references=[
+            Reference(
+                reference_id="1",
+                file_path="Richard Wingfield, 1st Viscount Powerscourt (third creation)",
+                content=["A biography."],
+            )
+        ],
+    )
+    assert titled is not None
+    assert titled.references == (
+        Reference(
+            reference_id="1",
+            file_path="Richard Wingfield, 1st Viscount Powerscourt (third creation)",
+            content=["A biography."],
+        ),
+    )
 
 
 def test_parse_evaluation_ignores_a_missing_information_value_that_is_not_a_list():
@@ -193,9 +309,9 @@ async def test_evaluate_numbers_chunk_text_and_omits_parent_text_from_evidence()
     assert evaluation.decision == "SUFFICIENT"
     prompt = llm.prompts[0]
     assert "RETRIEVED CONTEXT:" not in prompt
-    assert llm.kwargs["reasoning_effort"] == "low"
-    assert "[E1] Source: launch.pdf. Content: \"Product X launched on March 12.\"" in prompt
-    assert "[E2] Source: 2. Content: \"A second passage.\"" in prompt
+    assert llm.kwargs["reasoning_effort"] == "none"
+    assert '[1] Reference-ID(None), File-path("launch.pdf"), Content("Product X launched on March 12.")' in prompt
+    assert '[2] Reference-ID("2"), File-path(None), Content("A second passage.")' in prompt
     evidence, parents = prompt.split("RETRIEVED EVIDENCE:\n", 1)[1].split("PARENT OUTPUTS:\n", 1)
     assert "upstream fact" in parents
     assert "upstream fact" not in evidence
@@ -221,7 +337,8 @@ async def test_evaluate_uses_the_context_when_no_chunk_text_is_present():
 
     assert evaluation is not None
     assert evaluation.decision == "CANNOT_ANSWER"
-    assert '[E1] Source: retrieved context. Content: "No passages mention it."' in llm.prompts[0]
+    assert '[1] Reference-ID(None), File-path("empty.pdf")' in llm.prompts[0]
+    assert 'RETRIEVED CONTEXT:\nNo passages mention it.' in llm.prompts[0]
     assert "PARENT OUTPUTS:\nNone." in llm.prompts[0]
     assert "PREVIOUS ATTEMPTS:\nNone." in llm.prompts[0]
 

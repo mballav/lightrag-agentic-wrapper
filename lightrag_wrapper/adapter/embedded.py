@@ -415,11 +415,11 @@ def _normalize_query_output(
 def _references_from_payload(raw: dict[str, Any]) -> list[Reference] | None:
     """Prefer chunk text. The SDK's reference list is only an id and a file path."""
     data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
-    chunks = data.get("chunks") if isinstance(data.get("chunks"), list) else []
-    from_chunks = [_reference_from_chunk(chunk) for chunk in chunks if isinstance(chunk, dict)]
-    from_chunks = [item for item in from_chunks if item is not None]
-    if from_chunks:
-        return from_chunks
+    # chunks = data.get("chunks") if isinstance(data.get("chunks"), list) else []
+    # from_chunks = [_reference_from_chunk(chunk) for chunk in chunks if isinstance(chunk, dict)]
+    # from_chunks = [item for item in from_chunks if item is not None]
+    # if from_chunks:
+    #     return from_chunks
     listed = raw.get("references")
     if not isinstance(listed, list):
         listed = data.get("references")

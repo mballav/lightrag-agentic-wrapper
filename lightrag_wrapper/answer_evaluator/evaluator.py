@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Any
 
 from lightrag_wrapper.answer_evaluator.evaluator_prompt import SYSTEM_PROMPT
 from lightrag_wrapper.exceptions import LLMServiceError
@@ -70,6 +71,25 @@ class Evaluation:
     next_mode: QueryMode | None
     missing_information: list[str]
     claims: tuple[ClaimAssessment, ...]
+    references: tuple[Reference, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return values that ``json.dumps`` can encode."""
+        return {
+            "decision": self.decision,
+            "next_mode": None if self.next_mode is None else self.next_mode.value,
+            "missing_information": list(self.missing_information),
+            "claims": [
+                {
+                    "claim": claim.claim,
+                    "status": claim.status,
+                    "evidence_ids": list(claim.evidence_ids),
+                    "conflict": claim.conflict,
+                }
+                for claim in self.claims
+            ],
+            "references": [reference.model_dump() for reference in self.references],
+        }
 
 
 class AnswerEvaluator:
@@ -113,6 +133,7 @@ class AnswerEvaluator:
         evaluation = parse_evaluation(
             raw if isinstance(raw, str) else str(raw),
             used_modes=used_modes,
+            references=references or [],
         )
         if evaluation is None:
             logger.warning("Retrieval evaluator returned an unusable decision", payload=raw)
@@ -129,6 +150,7 @@ def parse_evaluation(
     raw: str,
     *,
     used_modes: Collection[str] | None = None,
+    references: list[Reference] | None = None,
 ) -> Evaluation | None:
     """Parse one evaluator JSON object. Return None when it cannot be followed.
 
@@ -160,11 +182,13 @@ def parse_evaluation(
     if decided is None:
         return None
     decision, next_mode = decided
+
     return Evaluation(
         decision=decision,
         next_mode=next_mode,
         missing_information=missing,
         claims=claims,
+        references=_relevant_references(payload.get("references"), references or []) if decision == "SUFFICIENT" else (),
     )
 
 
@@ -187,17 +211,46 @@ def _render_prompt(
 
 
 def _format_evidence(references: list[Reference], context: str) -> str:
-    items: list[str] = []
+    """One evidence line per retrieved reference.
+
+    Chunk text stays on the line when the reference has it. A reference list
+    with ids and file paths but no chunk text still names those references,
+    and the passage text follows as RETRIEVED CONTEXT.
+    """
+    lines: list[str] = []
     for reference in references:
-        source = reference.file_path or reference.reference_id or "retrieved context"
-        for chunk in reference.content or []:
-            text = chunk.strip()
-            if not text:
-                continue
-            items.append(f'[E{len(items) + 1}] Source: {source}. Content: "{text}"')
-    if items:
-        return "\n".join(items)
-    return f'[E1] Source: retrieved context. Content: "{context}"'
+        if reference.reference_id is None and reference.file_path is None:
+            continue
+        chunks = [chunk.strip() for chunk in reference.content or [] if chunk and chunk.strip()]
+        if chunks:
+            for chunk in chunks:
+                lines.append(_evidence_line(len(lines) + 1, reference, chunk))
+            continue
+    if not lines:
+        #  return f'[1] Reference-ID(None), File-path(None), Content("{_escape_evidence(context)}")'
+        return ""
+    body = "\n".join(lines)
+    return body
+
+
+def _evidence_line(index: int, reference: Reference, content: str | None) -> str:
+    line = (
+        f"[{index}] Reference-ID({_evidence_value(reference.reference_id)}), "
+        f"File-path({_evidence_value(reference.file_path)})"
+    )
+    if content is not None:
+        line += f', Content("{_escape_evidence(content)}")'
+    return line
+
+
+def _evidence_value(value: str | None) -> str:
+    if value is None:
+        return "None"
+    return f'"{_escape_evidence(value)}"'
+
+
+def _escape_evidence(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _format_parents(parents: list[UpstreamOutput]) -> str:
@@ -320,6 +373,134 @@ def _lower_than_a_used_mode(mode: QueryMode, used_modes: frozenset[str]) -> bool
         if used_rank is not None and used_rank > rank:
             return True
     return False
+
+
+def _relevant_references(value: object, available: list[Reference]) -> tuple[Reference, ...]:
+    """Reference objects named by a sufficient evaluation.
+
+    Each item has the form ``[n]: Reference-ID(...), File-path(...)``.
+    The content is copied from the retrieved reference with the same id and file path.
+    An unquoted ``None`` for the reference id or file path is a missing value.
+    """
+    if not isinstance(value, list):
+        return ()
+    references: list[Reference] = []
+    for item in value:
+        reference = _reference_from_text(item, available)
+        if reference is not None:
+            references.append(reference)
+    return tuple(references)
+
+
+def _reference_from_text(value: object, available: list[Reference]) -> Reference | None:
+    if not isinstance(value, str):
+        return None
+    parsed = _parse_reference_text(value.strip())
+    if parsed is None:
+        return None
+    reference_id, file_path = parsed
+    source = _matching_reference(available, reference_id, file_path)
+    content = list(source.content) if source is not None and source.content else None
+    return Reference(
+        reference_id=reference_id,
+        file_path=file_path,
+        content=content,
+    )
+
+
+def _parse_reference_text(text: str) -> tuple[str | None, str | None] | None:
+    """Read index, Reference-ID, and File-path. A trailing Content(...) is ignored."""
+    if not text.startswith("[") or "]" not in text:
+        return None
+    rest = text[text.index("]") + 1 :].lstrip()
+    if rest.startswith(":"):
+        rest = rest[1:].lstrip()
+    reference_id = _labeled_value(rest, "Reference-ID")
+    file_path = _labeled_value(rest, "File-path")
+    if reference_id is _ABSENT or file_path is _ABSENT:
+        return None
+    return reference_id, file_path
+
+
+_ABSENT = object()
+
+
+def _labeled_value(text: str, label: str) -> str | None | object:
+    marker = f"{label}("
+    start = text.lower().find(marker.lower())
+    if start < 0:
+        return _ABSENT
+    value = _read_paren_value(text, start + len(marker))
+    if value is None:
+        return _ABSENT
+    return _missing_or_text(value)
+
+
+def _read_paren_value(text: str, start: int) -> str | None:
+    """Value inside the parentheses that begin at ``start``."""
+    if start >= len(text):
+        return None
+    if text[start] in {'"', "'"}:
+        quote = text[start]
+        chars: list[str] = []
+        index = start + 1
+        while index < len(text):
+            char = text[index]
+            if char == "\\" and index + 1 < len(text):
+                chars.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                return "".join(chars)
+            chars.append(char)
+            index += 1
+        return None
+    depth = 1
+    index = start
+    while index < len(text):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[start:index]
+        index += 1
+    return None
+
+
+def _matching_reference(
+    available: list[Reference],
+    reference_id: str | None,
+    file_path: str | None,
+) -> Reference | None:
+    """Find the retrieved reference named by id, file path, or both."""
+    for reference in available:
+        id_matches = reference.reference_id == reference_id
+        path_matches = reference.file_path == file_path
+        if reference_id is not None and file_path is not None:
+            if id_matches and path_matches:
+                return reference
+        elif reference_id is not None and id_matches:
+            return reference
+        elif file_path is not None and path_matches:
+            return reference
+        elif reference_id is None and file_path is None and id_matches and path_matches:
+            return reference
+    return None
+
+
+def _missing_or_text(value: str) -> str | None:
+    text = _unwrap_quoted(value)
+    if not text or text == "None":
+        return None
+    return text
+
+
+def _unwrap_quoted(value: str) -> str:
+    text = value.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        return text[1:-1]
+    return text
 
 
 def _missing_information(value: object) -> list[str]:

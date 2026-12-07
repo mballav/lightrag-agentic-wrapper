@@ -8,7 +8,9 @@
 # Configuration:
 #   env/stack/prod/*.env        one credential file per data service
 #   env/lightrag-config/.env.prod
+#   env/lightrag-config/.env.prod.${LLM_PROFILE:-openai}
 #   env/wrapper/.env.prod
+#   env/wrapper/.env.prod.${LLM_PROFILE:-openai}
 # `environment` below only replaces hostnames and paths inside the Docker network.
 #
 # ${APP_PORT} and the other ${...} host bindings read a project `.env` or the
@@ -39,8 +41,10 @@ services:
       - env/stack/prod/neo4j.env
       - env/stack/prod/milvus.env
       - env/lightrag-config/.env.prod
+      - env/lightrag-config/.env.prod.${LLM_PROFILE:-openai}
       # LANGFUSE_TRACING_ENABLED in this file toggles LiteLLM and LangGraph tracing.
       - env/wrapper/.env.prod
+      - env/wrapper/.env.prod.${LLM_PROFILE:-openai}
     environment:
       <<: *container-env
       APP_HOST: 0.0.0.0
@@ -69,6 +73,7 @@ services:
       - env/stack/prod/neo4j.env
       - env/stack/prod/milvus.env
       - env/lightrag-config/.env.prod
+      - env/lightrag-config/.env.prod.${LLM_PROFILE:-openai}
     environment:
       <<: *container-env
     volumes:

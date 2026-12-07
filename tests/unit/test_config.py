@@ -8,8 +8,16 @@ from lightrag_wrapper.config import (
     get_config,
     resolve_app_env,
     resolve_env_files,
+    resolve_llm_profile,
 )
 from tests.conftest import make_config
+
+
+def test_resolve_llm_profile_rejects_unknown():
+    assert resolve_llm_profile(None) == "openai"
+    assert resolve_llm_profile(" GEMINI ") == "gemini"
+    with pytest.raises(ValueError, match="LLM_PROFILE"):
+        resolve_llm_profile("claude")
 
 
 def test_resolve_app_env(monkeypatch):
@@ -125,6 +133,52 @@ def test_require_embedded_bindings():
         make_config(llm_binding="anthropic").require_embedded_bindings()
     with pytest.raises(ValueError, match="EMBEDDING_BINDING"):
         make_config(embedding_binding="bedrock").require_embedded_bindings()
+
+
+def test_gemini_profile_is_rejected_in_embedded_mode():
+    with pytest.raises(ValueError, match="LLM_PROFILE=gemini"):
+        make_config(llm_profile="gemini", lightrag_mode="embedded").require_embedded_bindings()
+
+
+async def test_resolve_env_files_appends_the_selected_profile(tmp_path, monkeypatch):
+    monkeypatch.delenv("LLM_PROFILE", raising=False)
+    monkeypatch.delenv("STACK_ENV_FILE", raising=False)
+    monkeypatch.delenv("WRAPPER_ENV_FILE", raising=False)
+    monkeypatch.delenv("LIGHTRAG_ENV_FILE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    wrapper = tmp_path / "env" / "wrapper"
+    lightrag = tmp_path / "env" / "lightrag-config"
+    wrapper.mkdir(parents=True)
+    lightrag.mkdir(parents=True)
+    (wrapper / ".env.dev").write_text("LLM_PROFILE=gemini\n", encoding="utf-8")
+    (lightrag / ".env.dev").write_text("LLM_BINDING=openai\n", encoding="utf-8")
+    (lightrag / ".env.dev.gemini").write_text("LLM_BINDING=gemini\n", encoding="utf-8")
+    (wrapper / ".env.dev.gemini").write_text("LLM_MODEL=gemini-4-hydrogen\n", encoding="utf-8")
+    (lightrag / ".env.dev.openai").write_text("LLM_BINDING=openai\n", encoding="utf-8")
+    files = await resolve_env_files("dev")
+    assert [Path(item).name for item in files] == [
+        ".env.dev",
+        ".env.dev",
+        ".env.dev.gemini",
+        ".env.dev.gemini",
+    ]
+
+
+async def test_profile_overlay_overrides_process_llm_settings(tmp_path, monkeypatch):
+    base = tmp_path / ".env.dev"
+    overlay = tmp_path / ".env.dev.gemini"
+    base.write_text("LLM_BINDING=openai\nLLM_MODEL_CHEAP=gpt-6-luna\nLIGHTRAG_MODE=embedded\n", encoding="utf-8")
+    overlay.write_text(
+        "LLM_BINDING=gemini\nLLM_MODEL_CHEAP=gemini-4-hydrogen\nLIGHTRAG_MODE=server\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LLM_BINDING", "openai")
+    monkeypatch.setenv("LLM_MODEL_CHEAP", "gpt-6-luna")
+    monkeypatch.setenv("LIGHTRAG_MODE", "embedded")
+    loaded = await LightRAGConfig.from_env((base, overlay))
+    assert loaded.llm_binding == "gemini"
+    assert loaded.llm_model_cheap == "gemini-4-hydrogen"
+    assert loaded.lightrag_mode == "server"
 
 
 async def test_from_env_and_get_config(tmp_path, monkeypatch):

@@ -103,7 +103,6 @@ class QueryDecomposer:
                 model=self._llm.model_high_end,
                 reasoning_effort="high",
                 max_completion_tokens=12000,
-                timeout=180,
                 num_retries=2,
             )
         except LLMServiceError as exc:

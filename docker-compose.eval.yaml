@@ -45,8 +45,10 @@ services:
   #     - env/stack/dev/neo4j.env
   #     - env/stack/dev/milvus.env
   #     - env/lightrag-config/.env.dev
+  #     - env/lightrag-config/.env.dev.${LLM_PROFILE:-gemini}
   #     # LANGFUSE_TRACING_ENABLED in this file toggles LiteLLM and LangGraph tracing.
   #     - env/wrapper/.env.dev
+  #     - env/wrapper/.env.dev.${LLM_PROFILE:-gemini}
   #   environment:
   #     <<: *container-env
   #     LIGHTRAG_SERVER_URL: http://lightrag:9621
@@ -73,42 +75,43 @@ services:
   #       condition: service_healthy
   #   restart: unless-stopped
 
-  # lightrag:
-  #   image: ghcr.io/hkuds/lightrag:latest
-  #   ports:
-  #     - "127.0.0.1:${LIGHTRAG_PORT:-9621}:9621"
-  #   env_file:
-  #     - env/stack/dev/postgres.env
-  #     - env/stack/dev/neo4j.env
-  #     - env/stack/dev/milvus.env
-  #     - env/lightrag-config/.env.dev
-  #   environment:
-  #     <<: *container-env
-  #   volumes:
-  #     - ${LIGHTRAG_RAG_STORAGE:-./data/server/rag_storage}:/app/data/rag_storage
-  #     - ${LIGHTRAG_INPUTS:-./data/server/inputs}:/app/data/inputs
-  #   extra_hosts:
-  #     - "host.docker.internal:host-gateway"
-  #   depends_on:
-  #     docling:
-  #       condition: service_healthy
-  #     postgres:
-  #       condition: service_healthy
-  #     neo4j:
-  #       condition: service_healthy
-  #     milvus:
-  #       condition: service_healthy
-  #   healthcheck:
-  #     test:
-  #       [
-  #         "CMD-SHELL",
-  #         "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9621/health')\"",
-  #       ]
-  #     interval: 10s
-  #     timeout: 5s
-  #     retries: 12
-  #     start_period: 60s
-  #   restart: unless-stopped
+  lightrag:
+    image: ghcr.io/hkuds/lightrag:latest
+    ports:
+      - "127.0.0.1:${LIGHTRAG_PORT:-9621}:9621"
+    env_file:
+      - env/stack/dev/postgres.env
+      - env/stack/dev/neo4j.env
+      - env/stack/dev/milvus.env
+      - env/lightrag-config/.env.dev
+      - env/lightrag-config/.env.dev.${LLM_PROFILE:-gemini}
+    environment:
+      <<: *container-env
+    volumes:
+      - ${LIGHTRAG_RAG_STORAGE:-./data/server/rag_storage}:/app/data/rag_storage
+      - ${LIGHTRAG_INPUTS:-./data/server/inputs}:/app/data/inputs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      docling:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9621/health')\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
 
   docling:
     image: ghcr.io/docling-project/docling-serve-cpu:latest

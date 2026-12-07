@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Annotated, TypedDict
+from typing import Annotated, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -134,40 +134,58 @@ def _reason_system_prompt(node_type: str) -> str:
 
         "If a parent output is empty or does not contain a fact the operation needs, "
         "say that the fact is not in the parent outputs and name what is missing. Do not guess it. "
-        "When the operation requires arithmetic, use only numbers written in the parent outputs. "
-        "If a required number is absent, do not produce a total and any other calculations.\n\n"
+        "When the operation requires a calculation, use only numbers written in the parent outputs. "
+        "If a required number is absent, do not produce a total or any other result.\n"
+        "First name the quantity the Original User Query asks for and the exact number that quantity uses. "
+        "A nearby number in the same passage is a separate fact, not a substitute. "
+        "If the question asks about when an event happened, decide which part of the stated date it means before calculating, "
+        "report the full date as its own fact, and calculate only on that part.\n"
+        "Show every step: the operation, the numbers used, and the result of that step. "
+        "Do not jump from the inputs to the final number.\n"
+        "Before accepting the result, recompute it. If the result must have a property, test that property and write why it holds. "
+        "If you are choosing among candidates, test each candidate and test whether any number between a candidate and the target also qualifies. "
+        "Reject a candidate when a closer number also qualifies. "
+        "Select the qualifying value with the smallest absolute difference, and show each difference.\n"
+        "Derive every result from numbers written in the parent outputs. "
+        "Do not recall a familiar answer, and do not complete a calculation with knowledge that is not written there. "
+        "If a required fact is absent, say so instead of producing the missing part.\n\n"
 
         f"Write this operation's output: {operation}\n\n"
 
-        "When the node is a result, write the answer the user will read, in plain prose. "
-        "Lead with the answer to the original user query and the node query, then the supporting detail. Do not open with a label such as \"Here is\".\n"
-        "When the node is not a result, write an intermediate artifact for the next node. "
+        "When the node is a result, the answer is what the user will read. "
+        "The Original User Query is the question. The Node Query supplies the retrieved values. "
+        "Do not let a narrowed Node Query drop facts or change which number the calculation uses. "
+        "Do not open with a label such as \"Here is\", and do not restate the whole question in one sentence.\n"
+        "Shape that answer as follows:\n"
+        "  1. Open with the direct answer in one or two sentences. Bold the final value and the key names.\n"
+        "  2. Then give the reasoning as short bullets, one step each. Bold each name, date, and number. "
+        "For a lineage, name each person in the chain, including the parents and grandparents the parent outputs name.\n"
+        "  3. Then add every other fact in the parent outputs about those same people, works, places, and organizations: "
+        "birth and death, marriage, titles, roles, places, relatives, and what they did together. "
+        "A fact is required when it is about those entities, even if the Node Query did not ask for it. "
+        "Leave out entities that do not connect to the answer.\n"
+        "  4. Mark each factual sentence with its reference id in brackets, such as [1]. "
+        "Do not add a references heading or a reference list inside the answer.\n"
+        "A title or laqab is not a given name unless the parent outputs call it the person's first name. "
+        "If the given name is absent, say so, and still give the lineage and the facts that are present.\n"
+        "When the node is not a result, the answer is an intermediate artifact for the next node. "
         "Carry forward the facts, figures, constraints, and citations that later step needs. "
         "Do not address the user.\n\n"
-        "Do not wrap the output in code fences or in a JSON envelope unless the operation asks for that format. "
-        
-        "Provide a References section at the end of the response. Each reference document must directly support the facts presented in the response."
-        """References Section Format:
-        - The References section should be under heading: `### References`
-        - Reference list entries should adhere to the format: `* [n] Document Title`. Do not include a caret (`^`) after opening square bracket (`[`).
-        - The Document Title in the citation must retain its original language.
-        - Output each citation on an individual line
-        - Provide maximum of 5 most relevant citations.
-        - Do not generate footnotes section or any comment, summary, or explanation after the references.
-
-        5. Reference Section Example:
-        ```
-        ### References
-
-        - [1] Document Title One
-        - [2] Document Title Two
-        - [3] Document Title Three
-        ```
-        """
-        "\n\nAdditional Instructions: \n"
-        "  - You may add relevant and additional facts taken from the knowledge graph data, and retrieved passages from parent outputs if they will make the answer more complete and informative. \n"
-        "  - You **must** repeat phrases and information from the original user query and the node query carefully to make the answer more complete, logical, and informative. \n"
-        "  - If the parent outputs facilitate the operation, you **must** state that you do not have enough information to answer. Please also justify logically why the answer cannot be deduced from parent outputs. In such a case, if part of the question can be answered, make sure to include that answer as well. \n"
+        "Return only a JSON object. Do not write text before or after the JSON, and do not wrap it in code fences.\n"
+        'Use this schema: {"answer": "<answer-to-the-query>", "references": ["<ref1> <title1>", "<ref2> <title2>"]}\n'
+        "`answer` is this operation's full output.\n"
+        "Each `references` item is the reference id, one space, then the document title. Example: `1 Document Title One`.\n"
+        "The reference id is the `[n]` number from the parent Reference Document List, without brackets.\n"
+        "The document title must retain its original language.\n"
+        "Include at most 5 references, and only documents that directly support the answer. "
+        "This limit applies to the references array. It does not limit how many facts the answer includes.\n"
+        "Use an empty references array when no document supports the answer.\n\n"
+        "Additional Instructions: \n"
+        "  - Use the names from the Original User Query in the opening sentence, then write the short steps. "
+        "Do not pack the whole question into that sentence.\n"
+        "  - Take every fact from the parent outputs. Do not add a fact that is not written there.\n"
+        "  - If the parent outputs do not contain the information, state what is missing and why the missing part cannot be deduced. "
+        "Still include the part that can be answered, and the related facts that are present.\n"
     )
 
 _ANSWER_SYSTEM_PROMPT = """---Role---
@@ -186,43 +204,44 @@ Those retrievals are the ones this plan already fetched and assembled. Do not se
   - Carefully determine the user's intent from the Original User Query as well as the Node Query to fully understand the user's information need.
   - Scrutinize both `Knowledge Graph Data` and `Document Chunks` in the **Context**. Identify and extract all pieces of information that are directly relevant to answering the queries.
   - Weave the extracted facts into a coherent and logical response. Your own knowledge must ONLY be used to formulate fluent sentences and connect ideas, NOT to introduce any external information (from any outside sources).
-  - Track the reference id of the document chunk which directly supports the facts presented in the response. Correlate that id with the entries in the `Reference Document List` to generate the appropriate citations.
-  - Generate a references section at the end of the response. Each reference document must directly support the facts presented in the response.
-  - Do not generate anything after the reference section.
+  - Track the reference id of the document chunk which directly supports the facts presented in the response. Correlate that id with the entries in the `Reference Document List`, mark it in the answer as [n], and put those citations in the JSON `references` array.
+  - Each cited document must directly support the facts presented in the answer.
+  - Do not write anything outside the JSON object.
 
 2. Content & Grounding:
   - Strictly adhere to the provided context from the **Context**; DO NOT invent, assume, or infer any information not explicitly stated.
+  - The Original User Query is the question. The Node Query supplies the retrieved values. Do not let a narrowed Node Query drop facts or change which number a calculation uses.
+  - When a calculation is required, first name the quantity the Original User Query asks for and the exact number in the Context that quantity uses. A nearby number in the same passage is a separate fact, not a substitute. If the question asks about when an event happened, decide which part of the stated date it means before calculating, report the full date as its own fact, and calculate only on that part.
+  - Show every step: the operation, the numbers used, and the result of that step. Do not jump from the inputs to the final number. Before accepting the result, recompute it. If the result must have a property, test that property and write why it holds. If you are choosing among candidates, test each candidate and test whether any number between a candidate and the target also qualifies. Reject a candidate when a closer number also qualifies. Select the qualifying value with the smallest absolute difference, and show each difference.
+  - Derive every result from numbers written in the Context. Do not recall a familiar answer, and do not complete a calculation with knowledge that is not written there. If a required fact is absent, say so instead of producing the missing part.
+  - A title or laqab is not a given name unless the Context calls it the person's first name. If the given name is absent, say so, and still give the lineage and the facts that are present.
   - If the answer cannot be found in the **Context**, state that you do not have enough information to answer. Do not attempt to guess.
   - A note that an earlier step could not find a fact is part of the context. Keep that limit. Do not fill the gap.
 
 3. Formatting & Language:
-  - The response MUST be in the same language as the Original User Query.
-  - The response MUST utilize Markdown formatting for enhanced clarity and structure (e.g., headings, bold text, bullet points).
-  - The response should be presented in Multiple Paragraphs.
+  - The answer MUST be in the same language as the Original User Query.
+  - The answer MUST use Markdown. Bold the final value and the key names.
+  - Open with the direct answer in one or two sentences. Do not restate the whole question in that sentence, and do not open with a label such as "Here is".
+  - Then give the reasoning as short bullets, one step each.
+  - Then add the other facts from the Context about those same entities.
+  - Mark each factual sentence with its reference id in brackets, such as [1]. Do not add a references heading or a reference list inside the answer.
 
-4. References Section Format:
-  - The References section should be under heading: `### References`
-  - Reference list entries should adhere to the format: `* [n] Document Title`. Do not include a caret (`^`) after opening square bracket (`[`).
-  - The Document Title in the citation must retain its original language.
-  - Output each citation on an individual line
-  - Provide maximum of 5 most relevant citations.
-  - Do not generate footnotes section or any comment, summary, or explanation after the references.
+4. Output:
+  - Return only a JSON object. Do not write text before or after the JSON.
+  - Use this schema:
+    {"answer": "<answer-to-the-query>", "references": ["<ref1> <title1>", "<ref2> <title2>"]}
+  - `answer` is the full answer to the query.
+  - Each `references` item is the reference id, one space, then the document title. Example: `1 Document Title One`.
+  - The reference id is the `[n]` number from the Reference Document List, without brackets.
+  - The document title must retain its original language.
+  - Include at most 5 references, and only documents that directly support the answer. This limit applies to the references array. It does not limit how many facts the answer includes.
+  - Use an empty references array when no document supports the answer.
 
-5. Reference Section Example:
-```
-### References
-
-- [1] Document Title One
-- [2] Document Title Two
-- [3] Document Title Three
-```
-
-6. Additional Instructions: 
-   - Use only the knowledge graph data, retrieved passages, and assembled parent outputs in the Context. 
-   - Do not add facts from outside those retrievals. 
-   - You may add relevant and additional facts taken from the knowledge graph data, retrieved passages, and parent outputs if they will make the answer more complete and informative.
-   - You **must** repeat phrases and information from the Original User Query and the Node Query carefully to make the answer more complete, logical, and informative.
-   - If the context does not contain the information, you **must** state that you do not have enough information to answer. Please also justify logically why the answer cannot be deduced from the context. In such a case, if part of the question can be answered, make sure to include that answer as well.
+5. Additional Instructions: 
+   - After the direct answer and the steps, include every fact in the Context that names, dates, locates, or relates the same people and things: birth and death, marriage, titles, roles, places, parents, and the events that connect them. A fact is required when it is about those entities, even if the Node Query did not ask for it by name. Leave out entities that do not connect to the answer.
+   - Take those facts only from the Knowledge Graph Data, Document Chunks, and parent outputs. Do not add a fact that is not written there.
+   - Use the names from the Original User Query in the opening sentence. Do not pack the whole question into that sentence.
+   - If the context does not contain the information, you **must** state that you do not have enough information to answer. Please also justify logically why the answer cannot be deduced from the context. In such a case, if part of the question can be answered, make sure to include that answer as well, along with the related facts that are present.
 """
 
 
@@ -235,6 +254,7 @@ class NodeArtifact:
     subquery: str
     output: str
     references: list[Reference]
+    relevant_references: list[Reference]
     is_result_node: bool
     parents: list[NodeArtifact] = field(default_factory=list)
     mode: QueryMode | None = None
@@ -264,6 +284,7 @@ class _CallContext:
     low_level_keywords: list[str] | None = None
     timing: QueryTiming | None = None
     only_one_result_node: bool = False
+    user_query_id: Optional[str] = None
 
 
 class PlanExecutor:
@@ -292,6 +313,7 @@ class PlanExecutor:
         high_level_keywords: list[str] | None = None,
         low_level_keywords: list[str] | None = None,
         timing: QueryTiming | None = None,
+        user_query_id: Optional[str] = None,
     ) -> AsyncIterator[dict]:
         """Yield each result node as soon as it finishes. Do not sort or join them."""
 
@@ -303,6 +325,7 @@ class PlanExecutor:
             low_level_keywords=low_level_keywords,
             timing=timing,
             only_one_result_node=only_one_result_node,
+            user_query_id=user_query_id,
         )
         compiled = self._compile(nodes, context)
         try:
@@ -394,6 +417,8 @@ class PlanExecutor:
         last_references: list[Reference] = []
         result: QueryResult | None = None
         extra_used = 0
+        relevant_references: list[Reference] | None = None
+        evaluation = None
         while True:
             attempt = len(attempts) + 1
             keywords = _search_keywords(context, root=not parents, first_search=not attempts)
@@ -413,6 +438,15 @@ class PlanExecutor:
             )
             retrieved = result.response
             last_references = list(result.references or [])
+
+            with open(f"output_{context.user_query_id}_{node.id}_{time.time()}.txt", "w", encoding="utf-8") as f:
+                f.write(f"User Query ID: {context.user_query_id}\n")
+                f.write(f"Node ID: {node.id}\n")
+                f.write(f"Node Type: {node.node_type}\n")
+                f.write(f"Node Subquery: {grand_search or search}\n")
+                f.write(f"Node Retrieved: {retrieved}\n")
+                f.write(f"Node Last References: {last_references}\n")
+
             if extra_used >= self._max_extra_retrievals:
                 break
             evaluation = await self._timed_llm(
@@ -430,6 +464,7 @@ class PlanExecutor:
             )
             if evaluation is None:
                 break
+            relevant_references = list(evaluation.references) if evaluation.references else []
             attempts.append(
                 RetrievalAttempt(
                     mode=mode.value,
@@ -448,10 +483,13 @@ class PlanExecutor:
         if node.is_result_node:
             output = await self._timed_llm(
                 context,
-                self._synthesize(parents, retrieved, grand_search or search, context.user_query if context.only_one_result_node else None),
+                self._synthesize(parents, retrieved, grand_search or search, context.user_query if context.only_one_result_node else None, 
+                                 _union_references([parent.relevant_references for parent in parents] + [relevant_references or []])),
                 node,
                 "synthesize",
             )
+
+
         # with open(f"output_{node.id}.txt", "w") as f:
         #     f.write(f"Node ID: {node.id}\n")
         #     f.write(f"Node Type: {node.node_type}\n")
@@ -473,6 +511,9 @@ class PlanExecutor:
             parents=parents,
             references=_union_references(
                 [parent.references for parent in parents] + [last_references]
+            ),
+            relevant_references=_union_references(
+                [parent.relevant_references for parent in parents] + [relevant_references]
             ),
             is_result_node=node.is_result_node,
             mode=result.mode,
@@ -498,8 +539,8 @@ class PlanExecutor:
             response_format={"type": "json_object"},
         )
         standalone_search, grand_search = _resolved_searches(_as_text(raw), node.subquery)
-        logger.info(f"Resolved standalone: {standalone_search}")
-        logger.info(f"Resolved grand: {grand_search}")
+        logger.debug(f"Resolved standalone: {standalone_search}")
+        logger.debug(f"Resolved grand: {grand_search}")
         return standalone_search, grand_search
 
     async def _synthesize(
@@ -508,18 +549,21 @@ class PlanExecutor:
         retrieved: str,
         query: str,
         user_query: str | None,
+        parents_relevant_references: list[Reference] | None = None,
     ) -> str:
         context = retrieved.strip() or "None."
         parent_context = _answer_context_recursive(parents)
         if parent_context != "":
             context = f"{context}\n\n{parent_context}"
+
         raw = await self._llm.complete_prompt(
             _answer_prompt(query, user_query, context),
             system_prompt=_ANSWER_SYSTEM_PROMPT,
             model=self._llm.model_cheap,
             reasoning_effort="none",
+            response_format={"type": "json_object"},
         )
-        return _as_text(raw).strip()
+        return _format_synthesized_answer(_as_text(raw).strip(), parents_relevant_references)
 
     async def _reason(
         self,
@@ -539,22 +583,18 @@ class PlanExecutor:
             search = standalone_search
 
         logger.info(f"Search: {search} | Grand search: {grand_search}")
-        if node.is_result_node and node.node_type == "synthesize":
+        parents_text = _answer_context_recursive(parents) if parents else "None."
+        synthesized = node.is_result_node and node.node_type == "synthesize"
+        if synthesized:
             prompt = _answer_prompt(grand_search or search, context.user_query if context.only_one_result_node else None, _answer_context_recursive(parents))
             system_prompt = _ANSWER_SYSTEM_PROMPT
             completion_kwargs = {
                 "reasoning_effort": "none",
                 "timeout": 180,
                 "num_retries": 2,
+                "response_format": {"type": "json_object"},
             }
         else:
-            parents_text = _answer_context_recursive(parents) if parents else "None."
-            with open(f"output_{node.id}.txt", "w", encoding="utf-8") as f:
-                f.write(f"Node ID: {node.id}\n")
-                f.write(f"Node Type: {node.node_type}\n")
-                f.write(f"Node Subquery: {grand_search or search}\n")
-                f.write(f"Node parent text: {parents_text}\n")
-                f.write(f"Node Is Result Node: {node.is_result_node}\n")
             audience = (
                 "This node is a result. Write the answer the user will read."
                 if node.is_result_node
@@ -567,7 +607,7 @@ class PlanExecutor:
                 f"Operation type: {node.node_type}\n"
                 f"{audience}\n"
                 f"Parent outputs:\n{parents_text}\n\n"
-                "Write the complete node output now. "
+                "Write the complete node output now while answering the Original User Query and the Node Query. "
                 "Use only the parent outputs. "
                 "If a required fact is absent, name what is missing instead of returning an empty reply."
             )
@@ -577,6 +617,7 @@ class PlanExecutor:
                 "max_completion_tokens": 10000,
                 "timeout": 180,
                 "num_retries": 2,
+                "response_format": {"type": "json_object"},
             }
 
         try:
@@ -600,13 +641,25 @@ class PlanExecutor:
             raise
 
         node.subquery = grand_search or search
+        output = _format_synthesized_answer(_as_text(raw).strip(), _union_references([parent.relevant_references for parent in parents]))
+        with open(f"output_{context.user_query_id}_{node.id}_{time.time()}.txt", "w", encoding="utf-8") as f:
+            f.write(f"User Query ID: {context.user_query_id}\n")
+            f.write(f"Node ID: {node.id}\n")
+            f.write(f"Node Type: {node.node_type}\n")
+            f.write(f"Node Subquery: {grand_search or search}\n")
+            f.write(f"Node parent text: {parents_text}\n")
+            f.write(f"Node Is Result Node: {node.is_result_node}\n")
+            f.write(f"Node Output: {output}\n")
+            f.write(f"Node All Retrieved References: {_union_references([parent.references for parent in parents])}\n")
+            f.write(f"Node All Relevant References: {_union_references([parent.relevant_references for parent in parents])}\n")
         return NodeArtifact(
             node_id=node.id,
             node_type=node.node_type,
             subquery=node.subquery,
-            output=_as_text(raw).strip(),
+            output=output,
             parents=parents,
             references=_union_references([parent.references for parent in parents]),
+            relevant_references=_union_references([parent.relevant_references for parent in parents]),
             is_result_node=node.is_result_node,
         )
 
@@ -704,8 +757,70 @@ def _answer_prompt(query: str, user_query: str | None, context: str) -> str:
     return f"---Node Query---\n{query}\n\n" + (f"---Original User Query---\n{user_query}\n\n" if user_query else "") + f"---Context---\n{context}\n"
 
 
+def _format_synthesized_answer(raw: str, parents_relevant_references: list[Reference] | None = None) -> str:
+    """Turn a synthesized JSON answer into the answer plus a references section.
+
+    Expected object: {"answer": "...", "references": ["<ref> <title>", ...]}.
+    Text that is not that object is returned unchanged.
+    """
+    data = _json_object(raw)
+    if not data or not isinstance(data.get("answer"), str):
+        return raw
+    answer = data["answer"].strip()
+    lines = _synthesized_reference_lines(data.get("references"), parents_relevant_references)
+    if not lines:
+        return answer
+    return f"{answer}\n\n###References\n" + "\n".join(lines)
+
+
+def _synthesized_reference_lines(references: object, parents_relevant_references: list[Reference] | None = None) -> list[str]:
+    if not isinstance(references, list):
+        return []
+    lines: list[str] = []
+    seen_titles: set[str] = set()
+    last_index = 0
+    for item in references:
+        if not isinstance(item, str):
+            continue
+        ref, _, title = item.strip().partition(" ")
+        if not ref:
+            continue
+        if title in seen_titles:
+            continue
+        seen_titles.add(title)
+        title = title.strip()
+        lines.append(f"- [{ref}] {title}" if title else f"- [{ref}]")
+        last_index = int(ref)
+    for reference in parents_relevant_references or []:
+        title = _get_reference_title(reference, references)
+        if title in seen_titles:
+            continue
+        seen_titles.add(title)
+        last_index = last_index + 1
+        lines.append(f"- [{last_index}] {title}")
+    return lines
+
+
+def _get_reference_title(reference: Reference, references: list[str]) -> str:
+    title = reference.file_path or reference.reference_id
+    for item in references:
+        if not isinstance(item, str):
+            continue
+        ref, _, title_from_ref_list = item.strip().partition(" ")
+        if not ref:
+            continue
+        if ref == reference.reference_id:
+            if title_from_ref_list:
+                return title_from_ref_list
+    return title
+
+
 _KG_SECTION = re.compile(
     r"Knowledge Graph Data \((Entity|Relationship)\):\s*```(?:json)?\s*(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
+_CHUNK_SECTION = re.compile(
+    r"Document Chunks\b[^\n]*\n+```(?:json)?\s*(.*?)```",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -758,13 +873,13 @@ def _answer_context(parents: list[NodeArtifact]) -> str:
     entity_blocks: list[str] = []
     relation_blocks: list[str] = []
     for parent in parents:
-        passages = _passage_lines(parent.references)
+        entities, relations = _knowledge_graph_text(parent.output)
+        if entities and entities not in entity_blocks:
+            entity_blocks.append(entities)
+        if relations and relations not in relation_blocks:
+            relation_blocks.append(relations)
+        passages = _passages_for_parent(parent)
         if passages:
-            entities, relations = _knowledge_graph_text(parent.output)
-            if entities and entities not in entity_blocks:
-                entity_blocks.append(entities)
-            if relations and relations not in relation_blocks:
-                relation_blocks.append(relations)
             for line in passages:
                 title, _, text = line.partition(": ")
                 title = title or "unknown"
@@ -773,7 +888,7 @@ def _answer_context(parents: list[NodeArtifact]) -> str:
                     order.append(title)
                 if text and text not in by_title[title]:
                     by_title[title].append(text)
-        elif parent.output.strip():
+        elif parent.output.strip() and not entities and not relations:
             extras.append(parent.output.strip())
     chunks: list[str] = []
     listing: list[str] = []
@@ -861,20 +976,93 @@ def _format_reason_parents(parents: list[NodeArtifact]) -> str:
     return "\n\n".join(blocks)
 
 
-def _reason_parent_block(parent: NodeArtifact) -> str:
-    passages = _passage_lines(parent.references)
-    if parent.node_type == "retrieve" and not parent.is_result_node and passages:
-        body = "\n".join(passages)
-        citations = "none"
-    else:
-        body = parent.output
-        citations = "; ".join(_format_citation(ref) for ref in parent.references) or "none"
-    return (
-        f"Node {parent.node_id} ({parent.node_type})\n"
-        f"Subquery: {parent.subquery}\n"
-        f"Output:\n{body}\n"
-        f"Citations: {citations}"
-    )
+def _passages_for_parent(parent: NodeArtifact) -> list[str]:
+    """Passage lines for one parent.
+
+    LightRAG leaves ``Reference.content`` empty and puts the passage text in
+    the output's Document Chunks block, keyed by ``reference_id``. That block
+    is the source of the text. Reference ``content`` is used only when the
+    output has no chunk block.
+    """
+    from_output = _passages_from_output(parent)
+    if from_output:
+        return from_output
+    return _passage_lines(parent.references)
+
+
+def _passages_from_output(parent: NodeArtifact) -> list[str]:
+    chunks = _output_chunks(parent.output)
+    if not chunks:
+        return []
+    titles = {
+        ref.reference_id: ref.file_path or ref.reference_id or "unknown"
+        for ref in parent.references
+        if ref.reference_id
+    }
+    lines: list[str] = []
+    seen: set[str] = set()
+    ordered_ids = [ref.reference_id for ref in parent.references if ref.reference_id]
+    for ref_id in [*ordered_ids, *(ref_id for ref_id in chunks if ref_id not in ordered_ids)]:
+        if ref_id in seen:
+            continue
+        seen.add(ref_id)
+        source = titles.get(ref_id, ref_id)
+        for text in chunks.get(ref_id, []):
+            lines.append(f"{source}: {text}")
+    return lines
+
+
+def _output_chunks(output: str) -> dict[str, list[str]]:
+    """``reference_id`` to passage texts from a LightRAG Document Chunks block."""
+    found: dict[str, list[str]] = {}
+    for match in _CHUNK_SECTION.finditer(output):
+        for item in _chunk_items(match.group(1)):
+            ref_id = item.get("reference_id")
+            text = _chunk_text(item)
+            if ref_id is None or not text:
+                continue
+            key = str(ref_id)
+            bucket = found.setdefault(key, [])
+            if text not in bucket:
+                bucket.append(text)
+    return found
+
+
+def _chunk_items(body: str) -> list[dict]:
+    stripped = body.strip()
+    if not stripped:
+        return []
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    items: list[dict] = []
+    for line in stripped.splitlines():
+        line = line.strip().rstrip(",")
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            items.append(item)
+    return items
+
+
+def _chunk_text(item: dict) -> str:
+    content = item.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "\n".join(
+            part.strip() for part in content if isinstance(part, str) and part.strip()
+        )
+    return ""
 
 
 def _passage_lines(references: list[Reference]) -> list[str]:
@@ -914,7 +1102,6 @@ def _format_citation(ref: Reference) -> str:
     if not ref.content:
         return source
     return f"{source}: {' '.join(ref.content)}"
-
 
 def _union_references(groups: list[list[Reference]]) -> list[Reference]:
     seen: set[tuple[str | None, str | None, tuple[str, ...]]] = set()

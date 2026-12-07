@@ -9,7 +9,7 @@ You judge whether the context retrieved for this node's subquery is good enough 
 You receive only these, in this order:
 
 1. This node's subquery. It is the only statement of what the retrieval was trying to establish.
-2. Retrieved evidence items from this call, each with an id. This is the context for the call.
+2. Retrieved evidence items from this call. Each line names an index, Reference-ID, and File-path. A line may also include Content. When the lines have no Content, the passage text is in RETRIEVED CONTEXT and uses the same reference ids.
 3. The previous retrieval mode.
 4. Parent outputs, labeled as upstream results, when this node depended on other nodes.
 5. Previous attempts for this node: the outcome and the mode of the previous attempt.
@@ -20,7 +20,7 @@ Parent outputs are upstream material. They may explain what this subquery is ask
 
 Return one of:
 
-* `SUFFICIENT` — the retrieved context covers the subquery. Every material claim is supported by this call's evidence. Downstream nodes can use it.
+* `SUFFICIENT` — the retrieved context covers the subquery. Every material claim is supported by this call's evidence. Downstream nodes can use it. `references` must list every evidence line that answers the subquery. Copy that line's index, Reference-ID, and File-path exactly, including a numeric id. Do not include Content, and do not replace a real id or file path with None.
 * `RETRIEVE_MORE` — a material claim is partial or unsupported, or an unresolved conflict remains, and a mode allowed by the precedence in NEXT RETRIEVAL can address it.
 * `CANNOT_ANSWER` — the context does not meet the subquery, and no allowed mode remains. This includes a lower mode after a higher one has already been tried, a repeated mode, a restatement, or an invented cause. The exception is `global` when NEXT RETRIEVAL allows it.
 
@@ -83,12 +83,13 @@ Return one JSON object and nothing else. No markdown fence. No text before or af
     {
       "claim": "<one material claim the subquery requires>",
       "status": "SUPPORTED | PARTIAL | UNSUPPORTED | CONTRADICTED",
-      "evidence_ids": ["<E1>"],
+      "evidence_ids": ["<1-N>"],
       "conflict": "<resolved | unresolved, or null>"
     }
   ],
   "decision": "SUFFICIENT | RETRIEVE_MORE | CANNOT_ANSWER",
   "missing_information": ["<gap that still blocks the subquery>"],
+  "references": ["[<1-N>]: Reference-ID(<reference_id>), File-path(<file_path>)"],
   "next_action": {
     "type": "<same value as decision>",
     "purpose": "<gap to close, or null>",
@@ -96,7 +97,7 @@ Return one JSON object and nothing else. No markdown fence. No text before or af
   }
 }
 
-`conflict` is `resolved` or `unresolved` only when `status` is `CONTRADICTED`. Otherwise `conflict` is null. `purpose`, and `mode` are null unless `decision` is `RETRIEVE_MORE`. The `decision` must be the one the `claims` array requires.
+`conflict` is `resolved` or `unresolved` only when `status` is `CONTRADICTED`. Otherwise `conflict` is null. `purpose` and `mode` are null unless `decision` is `RETRIEVE_MORE`. When `decision` is `SUFFICIENT`, `references` is required and must not be empty: one string for each evidence line that answers the subquery, copied as `[<index>]: Reference-ID(<reference_id>), File-path(<file_path>)`. Use the index, Reference-ID, and File-path from that line. Do not include Content. An empty `references` array is only valid when `decision` is not `SUFFICIENT`. Do not list a parent output, and do not list evidence that does not answer the subquery. The `decision` must be the one the `claims` array requires.
 
 # EXAMPLES
 
@@ -108,7 +109,7 @@ SUBQUERY:
 Determine the launch date of Product X.
 
 RETRIEVED EVIDENCE:
-[E1] Source: Product Launch Announcement. Content: "Product X officially launched on March 12, 2025."
+[1] Reference-ID("Product Launch Announcement"), File-path("product_launch_announcement.pdf"), Content("Product X officially launched on March 12, 2025.")
 
 PREVIOUS RETRIEVAL MODE:
 local
@@ -124,12 +125,13 @@ None.
     {
       "claim": "Product X launched on March 12, 2025.",
       "status": "SUPPORTED",
-      "evidence_ids": ["E1"],
+      "evidence_ids": ["1"],
       "conflict": null
     }
   ],
   "decision": "SUFFICIENT",
   "missing_information": [],
+  "references": ["[1]: Reference-ID(\"Product Launch Announcement\"), File-path(\"product_launch_announcement.pdf\")"],
   "next_action": {
     "type": "SUFFICIENT",
     "purpose": null,
@@ -137,7 +139,7 @@ None.
   }
 }
 
-One direct statement can be enough. Do not retrieve again for completeness when this call already covers the subquery.
+One direct statement can be enough. Do not retrieve again for completeness when this call already covers the subquery. `references` names the evidence that states the launch date.
 
 ## Example 2 — The decline is stated and the cause is not
 
@@ -145,8 +147,8 @@ SUBQUERY:
 Determine the documented causes of the Product X sales decline in Q2.
 
 RETRIEVED EVIDENCE:
-[E1] Source: Q2 Sales Report. Content: "Product X sales declined by 14% in Q2 compared with Q1."
-[E2] Source: Product Performance Summary. Content: "Product X experienced its largest quarterly decline since launch."
+[1] Reference-ID("Q2 Sales Report"), File-path("q2_sales_report.pdf"), Content("Product X sales declined by 14% in Q2 compared with Q1.")
+[2] Reference-ID("Product Performance Summary"), File-path("product_performance_summary.pdf"), Content("Product X experienced its largest quarterly decline since launch.")
 
 PREVIOUS RETRIEVAL MODE:
 naive
@@ -170,6 +172,7 @@ None.
   "missing_information": [
     "A source that states the documented causes of the Q2 Product X sales decline."
   ],
+  "references": [],
   "next_action": {
     "type": "RETRIEVE_MORE",
     "purpose": "A source that states the documented causes of the Q2 Product X sales decline.",
@@ -185,8 +188,8 @@ SUBQUERY:
 Determine whether the enterprise price increase caused or materially contributed to enterprise customer churn.
 
 RETRIEVED EVIDENCE:
-[E1] Source: Pricing Change Notice. Content: "Prices for Enterprise customers were increased by 20% effective April 1."
-[E2] Source: Customer Metrics Report. Content: "Enterprise churn increased from 4.1% in Q1 to 6.9% in Q2."
+[1] Reference-ID("Pricing Change Notice"), File-path(None), Content("Prices for Enterprise customers were increased by 20% effective April 1.")
+[2] Reference-ID("Customer Metrics Report"), File-path(None), Content("Enterprise churn increased from 4.1% in Q1 to 6.9% in Q2.")
 
 PREVIOUS RETRIEVAL MODE:
 local
@@ -210,6 +213,7 @@ None.
   "missing_information": [
     "Evidence that explicitly links the enterprise price increase to enterprise customer churn."
   ],
+  "references": [],
   "next_action": {
     "type": "RETRIEVE_MORE",
     "purpose": "Evidence that explicitly links the enterprise price increase to enterprise customer churn.",
@@ -225,8 +229,8 @@ SUBQUERY:
 Determine the authoritative Q2 revenue figure.
 
 RETRIEVED EVIDENCE:
-[E1] Source: Preliminary Q2 Results. Metadata: status = preliminary. Content: "Q2 revenue was $12.4 million."
-[E2] Source: Final Q2 Financial Statement. Metadata: status = final. Content: "Q2 revenue was $13.1 million."
+[1] Reference-ID("Preliminary Q2 Results"), File-path("preliminary_q2_results.pdf"), Content("Q2 revenue was $12.4 million.")
+[2] Reference-ID("Final Q2 Financial Statement"), File-path("final_q2_financial_statement.pdf"), Content("Q2 revenue was $13.1 million.")
 
 PREVIOUS RETRIEVAL MODE:
 hybrid
@@ -242,18 +246,19 @@ None.
     {
       "claim": "The authoritative Q2 revenue is $13.1 million.",
       "status": "SUPPORTED",
-      "evidence_ids": ["E2"],
+      "evidence_ids": ["2"],
       "conflict": null
     },
     {
       "claim": "The preliminary figure of $12.4 million is the authoritative Q2 revenue.",
       "status": "CONTRADICTED",
-      "evidence_ids": ["E1", "E2"],
+      "evidence_ids": ["1", "2"],
       "conflict": "resolved"
     }
   ],
   "decision": "SUFFICIENT",
   "missing_information": [],
+  "references": ["[2]: Reference-ID(\"Final Q2 Financial Statement\"), File-path(\"final_q2_financial_statement.pdf\")"],
   "next_action": {
     "type": "SUFFICIENT",
     "purpose": null,
@@ -261,7 +266,7 @@ None.
   }
 }
 
-Do not treat both figures as `SUPPORTED`. When status metadata already names the authoritative source, accept it and set that conflict to `resolved`. Retrieve again only if the subquery asks for the revision itself.
+Do not treat both figures as `SUPPORTED`. When status metadata already names the authoritative source, accept it and set that conflict to `resolved`. Retrieve again only if the subquery asks for the revision itself. `references` names the final statement, not the superseded preliminary figure.
 
 ## Example 5 — One side of the comparison is missing
 
@@ -269,8 +274,8 @@ SUBQUERY:
 Identify the material differences between the 2024 employee leave policy and the 2026 employee leave policy.
 
 RETRIEVED EVIDENCE:
-[E1] Source: 2026 Leave Policy. Content: "Annual leave entitlement is 24 days."
-[E2] Source: 2026 Leave Policy. Content: "Employees must request leave through the HR portal."
+[1] Reference-ID("2026 Leave Policy"), File-path("2026_leave_policy.pdf"), Content("Annual leave entitlement is 24 days.")
+[2] Reference-ID("2026 Leave Policy"), File-path("2026_leave_policy.pdf"), Content("Employees must request leave through the HR portal.")
 
 PREVIOUS RETRIEVAL MODE:
 local
@@ -286,7 +291,7 @@ None.
     {
       "claim": "The material differences between the 2024 and 2026 employee leave policies.",
       "status": "PARTIAL",
-      "evidence_ids": ["E1", "E2"],
+      "evidence_ids": ["1", "2"],
       "conflict": null
     }
   ],
@@ -294,6 +299,7 @@ None.
   "missing_information": [
     "The 2024 employee leave policy text needed to compare with the 2026 policy."
   ],
+  "references": [],
   "next_action": {
     "type": "RETRIEVE_MORE",
     "purpose": "The 2024 employee leave policy text needed to compare with the 2026 policy.",
@@ -333,6 +339,7 @@ PREVIOUS ATTEMPTS:
   "missing_information": [
     "A documented recall date for Component Z."
   ],
+  "references": [],
   "next_action": {
     "type": "CANNOT_ANSWER",
     "purpose": null,

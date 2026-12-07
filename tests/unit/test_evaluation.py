@@ -845,11 +845,16 @@ async def test_cli_main_writes_the_three_files(tmp_path: Path, monkeypatch):
     )
     question = EvalQuestion("d1", "What?", "18", "finance", (), ())
 
+    seen: dict[str, str] = {}
+
     async def _compare(questions, **kwargs):
+        seen["judge_model"] = kwargs["judge_model"]
         return [QuestionComparison(question, SystemRun("n", [], 0.2, 1, []), SystemRun("a", [], 0.3, 1, []), None, [])]
 
     async def _config(path, workspace="evaluation", enable_rerank=None):
-        return LightRAGConfig()
+        return LightRAGConfig(llm_model_cheap="gemini-4-hydrogen")
+
+    monkeypatch.delenv("EVAL_JUDGE_MODEL", raising=False)
 
     monkeypatch.setattr(cli, "compare_questions", _compare)
     monkeypatch.setattr(cli, "load_isolated_config", _config)
@@ -861,6 +866,7 @@ async def test_cli_main_writes_the_three_files(tmp_path: Path, monkeypatch):
     reports = list((tmp_path / "runs").glob("*/report.md"))
     assert len(reports) == 1
     assert "Dataset: dragonball" in reports[0].read_text(encoding="utf-8")
+    assert seen["judge_model"] == "gemini-4-hydrogen"
 
 
 async def test_cli_question_id_runs_that_question_only(tmp_path: Path, monkeypatch, capsys):

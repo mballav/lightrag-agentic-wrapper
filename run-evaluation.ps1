@@ -32,10 +32,13 @@ $env:PYTHONUNBUFFERED = "1"
     --limit 10 `
     --seed 0 `
     --repeat 1 `
+    --model-profile gemini `
     --workspace morehopqa `
     --working-dir data/eval/morehopqa/rag_storage `
     --disable-rerank
-    # --question-id 78c31f420bb011ebab90acde48001122_18
+    # --disable-rerank `
+    # --question-id cc2516f80bd911eba7f7acde48001122_8
+    # --question-id cc2516f80bd911eba7f7acde48001122_8,5ae5305b5542990ba0bbb1f5_0,78c31f420bb011ebab90acde48001122_18
     # --ingest-only
 
 ##################################################################

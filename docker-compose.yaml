@@ -5,7 +5,8 @@
 #
 # Configuration lives in env files, selected by dev vs prod:
 #   env/stack/dev/*.env         one credential file per data service
-#   env/lightrag-config/.env.*  LightRAG: models, endpoints, parser, indexing
+#   env/lightrag-config/.env.*  LightRAG: endpoints, parser, indexing
+#   env/lightrag-config/.env.dev.${LLM_PROFILE}  LLM family for the server
 #   env/wrapper/.env.*          wrapper process: mode, HTTP, paths, upload dir
 # Later files override earlier ones. Compose `environment` below only replaces
 # hostnames and paths that differ inside the Docker network.
@@ -36,42 +37,44 @@ x-container-env: &container-env
 x-milvus-image: &milvus-image milvusdb/milvus:v3.0.3
 
 services:
-  app:
-    build: .
-    ports:
-      - "${APP_PORT:-8000}:8000"
-    env_file:
-      - env/stack/dev/postgres.env
-      - env/stack/dev/neo4j.env
-      - env/stack/dev/milvus.env
-      - env/lightrag-config/.env.dev
-      # LANGFUSE_TRACING_ENABLED in this file toggles LiteLLM and LangGraph tracing.
-      - env/wrapper/.env.dev
-    environment:
-      <<: *container-env
-      LIGHTRAG_SERVER_URL: http://lightrag:9621
-      DAG_VISUAL_DIR: /app/data/query_dags
-    volumes:
-      - ${EMBEDDED_RAG_STORAGE:-./data/embedded/rag_storage}:/app/data/rag_storage
-      - ${EMBEDDED_INPUTS:-./data/embedded/inputs}:/app/data/inputs
-      - ${WRAPPER_UPLOADS:-./data/wrapper/uploads}:/app/data/wrapper/uploads
-      - ${QUERY_DAGS:-./data/query_dags}:/app/data/query_dags
-      - ${WRAPPER_CODE_FOLDER:-./lightrag_wrapper}:/app/lightrag_wrapper
-      - ${WRAPPER_LOGS:-./data/logs}:/app/data/wrapper/logs
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    depends_on:
-      lightrag:
-        condition: service_healthy
-      docling:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      neo4j:
-        condition: service_healthy
-      milvus:
-        condition: service_healthy
-    restart: unless-stopped
+  # app:
+  #   build: .
+  #   ports:
+  #     - "${APP_PORT:-8000}:8000"
+  #   env_file:
+  #     - env/stack/dev/postgres.env
+  #     - env/stack/dev/neo4j.env
+  #     - env/stack/dev/milvus.env
+  #     - env/lightrag-config/.env.dev
+  #     - env/lightrag-config/.env.dev.${LLM_PROFILE:-gemini}
+  #     # LANGFUSE_TRACING_ENABLED in this file toggles LiteLLM and LangGraph tracing.
+  #     - env/wrapper/.env.dev
+  #     - env/wrapper/.env.dev.${LLM_PROFILE:-gemini}
+  #   environment:
+  #     <<: *container-env
+  #     LIGHTRAG_SERVER_URL: http://lightrag:9621
+  #     DAG_VISUAL_DIR: /app/data/query_dags
+  #   volumes:
+  #     - ${EMBEDDED_RAG_STORAGE:-./data/embedded/rag_storage}:/app/data/rag_storage
+  #     - ${EMBEDDED_INPUTS:-./data/embedded/inputs}:/app/data/inputs
+  #     - ${WRAPPER_UPLOADS:-./data/wrapper/uploads}:/app/data/wrapper/uploads
+  #     - ${QUERY_DAGS:-./data/query_dags}:/app/data/query_dags
+  #     - ${WRAPPER_CODE_FOLDER:-./lightrag_wrapper}:/app/lightrag_wrapper
+  #     - ${WRAPPER_LOGS:-./data/logs}:/app/data/wrapper/logs
+  #   extra_hosts:
+  #     - "host.docker.internal:host-gateway"
+  #   depends_on:
+  #     lightrag:
+  #       condition: service_healthy
+  #     docling:
+  #       condition: service_healthy
+  #     postgres:
+  #       condition: service_healthy
+  #     neo4j:
+  #       condition: service_healthy
+  #     milvus:
+  #       condition: service_healthy
+  #   restart: unless-stopped
 
   lightrag:
     image: ghcr.io/hkuds/lightrag:latest
@@ -82,6 +85,7 @@ services:
       - env/stack/dev/neo4j.env
       - env/stack/dev/milvus.env
       - env/lightrag-config/.env.dev
+      - env/lightrag-config/.env.dev.${LLM_PROFILE:-gemini}
     environment:
       <<: *container-env
     volumes:

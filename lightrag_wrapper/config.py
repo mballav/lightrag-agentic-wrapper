@@ -17,8 +17,21 @@ from lightrag_wrapper.models import QueryMode
 
 LightRAGMode = Literal["embedded", "server"]
 AppEnv = Literal["dev", "prod"]
+LLMProfile = Literal["openai", "gemini"]
 SUPPORTED_EMBEDDED_BINDINGS = frozenset({"openai", "azure_openai", "ollama", "anthropic"})
 SUPPORTED_APP_ENVS = frozenset({"dev", "prod"})
+SUPPORTED_LLM_PROFILES = frozenset({"openai", "gemini"})
+
+
+def resolve_llm_profile(profile: str | None = None) -> LLMProfile:
+    """Return ``openai`` or ``gemini``. An unknown value is rejected."""
+    value = (profile if profile is not None else os.getenv("LLM_PROFILE") or "openai").strip().lower()
+    if value not in SUPPORTED_LLM_PROFILES:
+        raise ValueError(
+            f"LLM_PROFILE={value!r} is not supported. "
+            f"Use one of {sorted(SUPPORTED_LLM_PROFILES)}."
+        )
+    return value  # type: ignore[return-value]
 
 
 def resolve_app_env(app_env: str | None = None) -> AppEnv:
@@ -61,7 +74,29 @@ async def resolve_env_files(
     for path in (*_stack_paths(stack), lightrag, wrapper):
         if await aiofiles.ospath.isfile(path):
             files.append(str(path))
+    profile = await _selected_llm_profile(wrapper)
+    for path in (lightrag, wrapper):
+        overlay = _profile_overlay(path, profile)
+        if await aiofiles.ospath.isfile(overlay):
+            files.append(str(overlay))
     return tuple(files)
+
+
+def _profile_overlay(base: Path, profile: str) -> Path:
+    """``.env.dev`` plus ``gemini`` is ``.env.dev.gemini``."""
+    return Path(f"{base}.{profile}")
+
+
+def _is_llm_profile_file(path: str) -> bool:
+    return Path(path).name.endswith(".openai") or Path(path).name.endswith(".gemini")
+
+
+async def _selected_llm_profile(wrapper_file: Path) -> LLMProfile:
+    """Process ``LLM_PROFILE`` wins. Otherwise read it from the wrapper base file."""
+    selected = os.getenv("LLM_PROFILE")
+    if not selected and await aiofiles.ospath.isfile(wrapper_file):
+        selected = (await _load_dotenv_file(wrapper_file)).get("LLM_PROFILE")
+    return resolve_llm_profile(selected)
 
 
 # Clients talk to Postgres, Neo4j, and Milvus. MinIO is only the Milvus object store.
@@ -86,23 +121,27 @@ async def _load_dotenv_file(path: str | Path) -> dict[str, str]:
     }
 
 
-async def _apply_dotenv_files(files: tuple[str, ...]) -> None:
+async def _apply_dotenv_files(files: tuple[str, ...], *, override: bool = False) -> None:
     values: dict[str, str] = {}
     for file in files:
         if not await aiofiles.ospath.isfile(file):
             continue
         values.update(await _load_dotenv_file(file))
     for key, value in values.items():
-        os.environ.setdefault(key, value)
+        if override:
+            os.environ[key] = value
+        else:
+            os.environ.setdefault(key, value)
 
 
 class LightRAGConfig(BaseSettings):
     """Wrapper + LightRAG settings from env vars and split `.env` files.
 
     `env/stack/{dev|prod}/*.env` holds credentials shared with the data services.
-    `env/lightrag-config/.env.{dev|prod}` holds LLM, embedding, storage
-    endpoints, and server process settings. `env/wrapper/.env.{dev|prod}` holds
-    wrapper process settings. `APP_ENV` selects the set. Later files win.
+    `env/lightrag-config/.env.{dev|prod}` holds embedding, storage endpoints, and
+    server process settings. `env/wrapper/.env.{dev|prod}` holds wrapper process
+    settings and `LLM_PROFILE`. The matching `.openai` or `.gemini` overlay
+    replaces the LLM settings. `APP_ENV` selects dev or prod.
     """
 
     model_config = SettingsConfigDict(
@@ -113,6 +152,7 @@ class LightRAGConfig(BaseSettings):
     )
 
     app_env: AppEnv = "dev"
+    llm_profile: LLMProfile = "openai"
 
     # --- Adapter routing ---
     lightrag_mode: LightRAGMode = Field(
@@ -180,6 +220,14 @@ class LightRAGConfig(BaseSettings):
     llm_model_high_end: str = "gpt-6.2-sol"
     llm_timeout: int = Field(default=240, ge=0)
     max_async_llm: int = Field(default=4, ge=1)
+
+    # High-end calls use this Gemini model instead of LLM_MODEL_HIGH_END.
+    gemini_llm_binding: str = "gemini"
+    gemini_llm_binding_host: str | None = "https://generativelanguage.googleapis.com"
+    gemini_llm_binding_api_key: str | None = None
+    gemini_llm_model_high_end: str = "gemini-4-neon"
+    gemini_llm_timeout: int = Field(default=480, ge=0)
+    gemini_max_async_llm: int = Field(default=4, ge=1)
     azure_openai_api_version: str | None = None
 
     # --- LiteLLM service (retries / reliability) ---
@@ -278,14 +326,14 @@ class LightRAGConfig(BaseSettings):
     max_relation_tokens: int = Field(default=8000, ge=1)
     max_total_tokens: int = Field(default=30000, ge=1)
 
-    @field_validator("app_env", "lightrag_mode", mode="before")
+    @field_validator("app_env", "lightrag_mode", "llm_profile", mode="before")
     @classmethod
     def _normalize_mode(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lower()
         return value
 
-    @field_validator("llm_binding", "embedding_binding", mode="before")
+    @field_validator("llm_binding", "embedding_binding", "gemini_llm_binding", mode="before")
     @classmethod
     def _normalize_binding(cls, value: object) -> object:
         if isinstance(value, str):
@@ -296,7 +344,12 @@ class LightRAGConfig(BaseSettings):
         return value
 
     def require_embedded_bindings(self) -> None:
-        """Embedded mode only wires openai, azure_openai, and ollama."""
+        """Embedded mode only wires openai, azure_openai, ollama, and anthropic."""
+        if self.llm_profile == "gemini":
+            raise ValueError(
+                "LLM_PROFILE=gemini is not supported in embedded mode. "
+                "Set LIGHTRAG_MODE=server and let the LightRAG server handle Gemini."
+            )
         for kind, binding in (
             ("LLM_BINDING", self.llm_binding),
             ("EMBEDDING_BINDING", self.embedding_binding),
@@ -339,7 +392,10 @@ class LightRAGConfig(BaseSettings):
             files = (str(env_file),)
         else:
             files = tuple(str(path) for path in env_file)
-        await _apply_dotenv_files(files)
+        base = tuple(path for path in files if not _is_llm_profile_file(path))
+        overlays = tuple(path for path in files if _is_llm_profile_file(path))
+        await _apply_dotenv_files(base)
+        await _apply_dotenv_files(overlays, override=True)
         return cls()
 
 
@@ -351,3 +407,9 @@ async def get_config() -> LightRAGConfig:
     if _config is None:
         _config = await LightRAGConfig.from_env()
     return _config
+
+
+def reset_config() -> None:
+    """Drop the cached config so the next load reads the current environment."""
+    global _config
+    _config = None

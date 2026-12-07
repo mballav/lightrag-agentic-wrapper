@@ -8,6 +8,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from lightrag_wrapper.config import reset_config
 from lightrag_wrapper.evaluation.datasets import (
     download_dragonball,
     load_dataset,
@@ -48,7 +49,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--concurrency", type=int, default=_int_env("EVAL_CONCURRENCY", 2))
     parser.add_argument("--native-mode", default=os.getenv("EVAL_NATIVE_MODE", "mix"))
-    parser.add_argument("--judge-model", default=os.getenv("EVAL_JUDGE_MODEL", "gpt-6-luna"))
+    parser.add_argument(
+        "--model-profile",
+        choices=["openai", "gemini"],
+        default=None,
+        help="LLM family for this run. Overrides LLM_PROFILE and the LLM settings already in the process. Gemini uses the LightRAG server.",
+    )
+    parser.add_argument(
+        "--judge-model",
+        default=os.getenv("EVAL_JUDGE_MODEL"),
+        help="Judge model. Defaults to LLM_MODEL_CHEAP when omitted.",
+    )
     parser.add_argument(
         "--prices",
         default=os.getenv("EVAL_PRICES", str(DEFAULT_PRICES_PATH)),
@@ -106,6 +117,9 @@ async def _run(args: argparse.Namespace) -> None:
         if requested:
             raise SystemExit(f"No questions from the id list were found in {args.dataset}.")
         raise SystemExit("No questions matched the dataset, category, and limit.")
+    if args.model_profile:
+        os.environ["LLM_PROFILE"] = args.model_profile
+        reset_config()
     config = await load_isolated_config(
         Path(args.working_dir),
         args.workspace,
@@ -125,7 +139,7 @@ async def _run(args: argparse.Namespace) -> None:
     comparisons = await compare_questions(
         questions,
         config=config,
-        judge_model=args.judge_model,
+        judge_model=args.judge_model or config.llm_model_cheap,
         native_mode=QueryMode(args.native_mode),
         concurrency=args.concurrency,
         repeats=args.repeat,

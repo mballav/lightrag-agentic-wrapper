@@ -14,6 +14,7 @@ import gc
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import numpy as np
 import tenacity
@@ -129,13 +130,35 @@ async def close_llm_clients() -> None:
 def _import_litellm() -> Any:
     try:
         import litellm
-
         apply_litellm_tracing(litellm)
     except ImportError as exc:
         raise LLMServiceError(
             "litellm is required for LLMService. Install it from requirements.txt."
         ) from exc
     return litellm
+
+
+_GEMINI_API_HOST = "generativelanguage.googleapis.com"
+
+
+def gemini_chat_api_base(api_base: str | None) -> str:
+    """Return a Gemini host LiteLLM can append ``/models/{model}:{method}`` to.
+
+    LiteLLM treats ``api_base`` as the version root and builds
+    ``{api_base}/models/{model}:generateContent``. The Google service root
+    has no version, so that request 404s. ``/v1beta`` is the root the
+    LightRAG server uses for the same models.
+    """
+    root = f"https://{_GEMINI_API_HOST}/v1beta"
+    if api_base is None or not api_base.strip():
+        return root
+    cleaned = api_base.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.netloc != _GEMINI_API_HOST:
+        return cleaned
+    if parsed.path.rstrip("/") in ("",):
+        return f"{parsed.scheme}://{parsed.netloc}/v1beta"
+    return cleaned
 
 
 def resolve_litellm_model(binding: str, model: str) -> str:
@@ -153,6 +176,8 @@ def resolve_litellm_model(binding: str, model: str) -> str:
         return f"azure/{cleaned}"
     if provider == "ollama":
         return f"ollama/{cleaned}"
+    if provider == "gemini":
+        return f"gemini/{cleaned}"
     return cleaned
 
 
@@ -231,7 +256,24 @@ class LLMService:
         )
         self._model_cheap = model_cheap or (config.llm_model_cheap if config else "gpt-6-luna")
         self._model_mid_tier = model_mid_tier or (config.llm_model_mid_tier if config else "gpt-6.1-terra")
-        self._model_high_end = model_high_end or (config.llm_model_high_end if config else "gpt-6.2-sol")
+        self._gemini_high_end = config is not None and config.llm_profile == "gemini"
+        if self._gemini_high_end:
+            self._high_end_binding = config.gemini_llm_binding
+            self._model_high_end = model_high_end or config.gemini_llm_model_high_end
+            self._high_end_api_key = config.gemini_llm_binding_api_key
+            self._high_end_api_base = config.gemini_llm_binding_host
+            self._high_end_timeout = float(config.gemini_llm_timeout)
+            self._high_end_max_async = config.gemini_max_async_llm
+        else:
+            self._high_end_binding = self._binding
+            self._model_high_end = model_high_end or (
+                config.llm_model_high_end if config is not None else "gpt-6.2-sol"
+            )
+            self._high_end_api_key = None
+            self._high_end_api_base = None
+            self._high_end_timeout = float(config.llm_timeout if config is not None else 240)
+            self._high_end_max_async = config.max_async_llm if config is not None else 4
+        self._high_end_slots: asyncio.Semaphore | None = None
         self._embedding_model = embedding_model or (
             config.embedding_model if config else "text-embedding-3-small"
         )
@@ -313,7 +355,7 @@ class LLMService:
 
     @property
     def model_high_end(self) -> str:
-        return resolve_litellm_model(self._binding, self._model_high_end)
+        return resolve_litellm_model(self._high_end_binding, self._model_high_end)
 
     @property
     def embedding_model(self) -> str:
@@ -719,13 +761,72 @@ class LLMService:
             if base:
                 prepared["api_base"] = base
 
+        if self._is_high_end_model(prepared.get("model")):
+            prepared["model"] = self.model_high_end
+            if self._high_end_api_key:
+                prepared["api_key"] = self._high_end_api_key
+            if self._high_end_api_base:
+                prepared["api_base"] = self._high_end_api_base
+            prepared["timeout"] = self._high_end_timeout
+            if self._gemini_high_end:
+                prepared.pop("api_version", None)
+        elif (
+            self._uses_cheap_or_mid_tier(prepared.get("model"))
+            and isinstance(prepared.get("model"), str)
+            and str(prepared.get("model")).startswith("gemini/")
+        ):
+            # LiteLLM maps reasoning_effort="low" to Gemini thinkingLevel "low".
+            # thinking_level is set as well so the call carries the requested parameter.
+            prepared["thinking_level"] = "low"
+
+        model_name = prepared.get("model")
+        if (
+            operation != "aembedding"
+            and isinstance(model_name, str)
+            and model_name.startswith("gemini/")
+        ):
+            prepared["api_base"] = gemini_chat_api_base(prepared.get("api_base"))
+
         if self._api_version and "api_version" not in prepared:
             prepared["api_version"] = self._api_version
 
         apply_call_tracing(prepared)
         return prepared
 
+    def _is_high_end_model(self, model: object) -> bool:
+        if not isinstance(model, str):
+            return False
+        cleaned = model.strip()
+        return cleaned == self._model_high_end or cleaned == self.model_high_end
+
+    def _uses_cheap_or_mid_tier(self, model: object) -> bool:
+        if not isinstance(model, str):
+            return False
+        cleaned = model.strip()
+        return cleaned in {
+            self._model_cheap,
+            self._model_mid_tier,
+            self.model_cheap,
+            self.model_mid_tier,
+        }
+
+    def _high_end_limiter(self) -> asyncio.Semaphore:
+        if self._high_end_slots is None:
+            self._high_end_slots = asyncio.Semaphore(max(1, self._high_end_max_async))
+        return self._high_end_slots
+
     async def _execute(
+        self,
+        operation: str,
+        fn: Callable[..., Any],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        if self._is_high_end_model(kwargs.get("model")):
+            async with self._high_end_limiter():
+                return await self._execute_attempt(operation, fn, kwargs)
+        return await self._execute_attempt(operation, fn, kwargs)
+
+    async def _execute_attempt(
         self,
         operation: str,
         fn: Callable[..., Any],

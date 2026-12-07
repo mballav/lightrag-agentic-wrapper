@@ -56,6 +56,7 @@ class _LLM:
         self.evaluations = []
         self.fail_evaluator = False
         self.synthesis = None
+        self.reason = None
 
     async def complete_prompt(self, prompt, **kwargs):
         self.prompts.append(prompt)
@@ -82,8 +83,10 @@ class _LLM:
         if "provided **Context**" in system:
             if self.synthesis is not None:
                 return self.synthesis
-            query = prompt.split("---User Query---\n", 1)[1].split("\n", 1)[0]
+            query = prompt.split("---Node Query---\n", 1)[1].split("\n", 1)[0]
             return f"answer:{query}"
+        if "one operation" in system and self.reason is not None:
+            return self.reason
         return "assembled answer"
 
 
@@ -707,6 +710,80 @@ def test_format_reason_parents_includes_ancestors():
     assert "Fulton County" in text
 
 
+async def test_synthesize_json_is_formatted_for_a_result_retrieval():
+    executor, llm, _adapter, _router = _executor()
+    llm.synthesis = json.dumps(
+        {
+            "answer": "The allowance is 18 days.",
+            "references": ["1 Vacation Policy"],
+        }
+    )
+    nodes = [_node(1, "retrieve", "vacation policy", [], True)]
+
+    events = await _events(executor, nodes, user_query="What is the vacation policy?")
+
+    assert events[0]["response"] == (
+        "The allowance is 18 days.\n\n###References\n- [1] Vacation Policy"
+    )
+
+
+async def test_synthesize_json_is_formatted_for_a_synthesize_node():
+    executor, llm, _adapter, _router = _executor()
+    llm.synthesis = json.dumps(
+        {
+            "answer": "Atlanta.",
+            "references": ["2 City Guide"],
+        }
+    )
+    nodes = [
+        _node(1, "retrieve", "Find the city.", [], False),
+        _node(2, "synthesize", "Name the city.", [1], True),
+    ]
+
+    events = await _events(executor, nodes, user_query="Which city?")
+
+    assert events[0]["response"] == "Atlanta.\n\n###References\n- [2] City Guide"
+
+
+async def test_reason_json_is_formatted_for_the_node_output():
+    executor, llm, _adapter, _router = _executor()
+    llm.reason = json.dumps(
+        {
+            "answer": "The 2026 policy adds two days.",
+            "references": ["2 2026 policy.pdf"],
+        }
+    )
+    nodes = [
+        _node(1, "retrieve", "2024 policy", [], False),
+        _node(2, "retrieve", "2026 policy", [], False),
+        _node(3, "compare", "Compare the two policies.", [1, 2], True),
+    ]
+
+    events = await _events(executor, nodes, user_query="Compare the 2024 and 2026 policies.")
+
+    assert events[0]["response"] == (
+        "The 2026 policy adds two days.\n\n###References\n- [2] 2026 policy.pdf"
+    )
+
+
+def test_format_synthesized_answer_builds_the_reference_section():
+    from lightrag_wrapper.query_executor.executor import _format_synthesized_answer
+
+    raw = json.dumps(
+        {
+            "answer": "The allowance is 18 days.",
+            "references": ["1 Vacation Policy", "2 Employee Handbook"],
+        }
+    )
+    assert _format_synthesized_answer(raw) == (
+        "The allowance is 18 days.\n\n"
+        "###References\n"
+        "- [1] Vacation Policy\n"
+        "- [2] Employee Handbook"
+    )
+    assert _format_synthesized_answer("not json") == "not json"
+
+
 def test_answer_context_recursive_includes_each_ancestor_once():
     from lightrag_wrapper.query_executor.executor import NodeArtifact, _answer_context_recursive
 
@@ -716,6 +793,7 @@ def test_answer_context_recursive_includes_each_ancestor_once():
         subquery="which state",
         output="Georgia",
         references=[],
+        relevant_references=[],
         is_result_node=False,
     )
     parent = NodeArtifact(
@@ -724,6 +802,7 @@ def test_answer_context_recursive_includes_each_ancestor_once():
         subquery="which city",
         output="Atlanta",
         references=[],
+        relevant_references=[],
         is_result_node=False,
         parents=[grandparent],
     )
@@ -756,6 +835,7 @@ def test_answer_context_keeps_parent_knowledge_graph():
                 content=["Pakistan Editor of Aman ki Asha"],
             )
         ],
+        relevant_references=[],
         is_result_node=False,
     )
     context = _answer_context([parent])
@@ -766,6 +846,57 @@ def test_answer_context_keeps_parent_knowledge_graph():
     assert "co-sponsored by the Jang Group" in context
     assert "[1] Beena Sarwar" in context
     assert "ignored because references exist" not in context
+
+
+def test_answer_context_reads_chunk_text_when_reference_content_is_empty():
+    from lightrag_wrapper.query_executor.executor import NodeArtifact, _answer_context
+
+    parent = NodeArtifact(
+        node_id=8,
+        node_type="retrieve",
+        subquery="who succeeded whom",
+        output=(
+            "Knowledge Graph Data (Entity):\n\n```json\n"
+            '{"entity": "Edward Cromwell", "description": "son of Henry Cromwell"}\n'
+            "```\n\n"
+            "Knowledge Graph Data (Relationship):\n\n```json\n"
+            '{"entity1": "Edward Cromwell", "entity2": "Henry Cromwell", "description": "Henry was the father"}\n'
+            "```\n\n"
+            "Document Chunks (Each entry has a reference_id refer to the `Reference Document List`):\n\n"
+            "```json\n"
+            '{"reference_id": "1", "content": "Henry Cromwell was an English peer."}\n'
+            '{"reference_id": "4", "content": "Richard Wingfield was elevated in 1743."}\n'
+            "```\n\n"
+            "Reference Document List:\n\n"
+            "```\n"
+            "[1] Henry Cromwell, 2nd Baron Cromwell\n"
+            "[4] Richard Wingfield, 1st Viscount Powerscourt (third creation)\n"
+            "```\n"
+        ),
+        references=[
+            Reference(
+                reference_id="1",
+                file_path="Henry Cromwell, 2nd Baron Cromwell",
+                content=None,
+            ),
+            Reference(
+                reference_id="4",
+                file_path="Richard Wingfield, 1st Viscount Powerscourt (third creation)",
+                content=None,
+            ),
+        ],
+        relevant_references=[],
+        is_result_node=False,
+    )
+    context = _answer_context([parent])
+    assert "Knowledge Graph Data (Entity):" in context
+    assert "son of Henry Cromwell" in context
+    assert "Henry was the father" in context
+    assert "[1] Henry Cromwell, 2nd Baron Cromwell:" in context
+    assert "Henry Cromwell was an English peer." in context
+    assert "[2] Richard Wingfield, 1st Viscount Powerscourt (third creation):" in context
+    assert "Richard Wingfield was elevated in 1743." in context
+    assert context.count("Henry Cromwell was an English peer.") == 1
 
 
 def test_answer_context_without_passages_keeps_the_parent_output_once():
@@ -781,6 +912,7 @@ def test_answer_context_without_passages_keeps_the_parent_output_once():
             "```"
         ),
         references=[],
+        relevant_references=[],
         is_result_node=False,
     )
     context = _answer_context([parent])
