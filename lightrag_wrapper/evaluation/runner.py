@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from lightrag_wrapper.adapter import create_adapter
-from lightrag_wrapper.config import LightRAGConfig, get_config
+from lightrag_wrapper.config import LightRAGConfig, apply_llm_profile, get_config
 from lightrag_wrapper.evaluation.datasets import EvalQuestion
 from lightrag_wrapper.evaluation.judge import (
     JUDGE_SYSTEM_PROMPT,
@@ -89,13 +89,13 @@ def isolated_config(
     *,
     enable_rerank: bool | None = None,
 ) -> LightRAGConfig:
-    """Embedded settings that do not use the production working directory or workspace.
+    """Isolate the working directory and workspace without changing the profile's mode.
 
+    OpenAI stays embedded. Gemini stays on the LightRAG server.
     ``enable_rerank=False`` turns off LightRAG's reranker for every query in the run.
     ``None`` keeps the value already on ``base``.
     """
     update: dict[str, Any] = {
-        "lightrag_mode": "server",
         "working_dir": str(working_dir),
         "workspace": workspace,
         "save_dag_visual": False,
@@ -435,11 +435,24 @@ async def load_isolated_config(
     workspace: str = "evaluation",
     *,
     enable_rerank: bool | None = None,
+    model_profile: str | None = None,
 ) -> LightRAGConfig:
-    """Process configuration with the evaluation working directory and workspace."""
-    return isolated_config(
+    """Process configuration for one evaluation run.
+
+    ``model_profile`` selects the OpenAI or Gemini overlay and replaces LLM
+    settings already in the process. The profile's mode is kept.
+    """
+    selected = apply_llm_profile(model_profile) if model_profile else None
+    config = isolated_config(
         await get_config(),
         working_dir,
         workspace=workspace,
         enable_rerank=enable_rerank,
     )
+    if selected and config.llm_profile != selected:
+        raise RuntimeError(
+            f"--model-profile {selected} did not load. "
+            f"The configuration is {config.llm_profile} "
+            f"({config.llm_binding}, {config.llm_model_cheap})."
+        )
+    return config

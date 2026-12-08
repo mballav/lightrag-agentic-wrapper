@@ -8,7 +8,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lightrag_wrapper.config import reset_config
+from lightrag_wrapper.config import LightRAGConfig
 from lightrag_wrapper.evaluation.datasets import (
     download_dragonball,
     load_dataset,
@@ -53,7 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--model-profile",
         choices=["openai", "gemini"],
         default=None,
-        help="LLM family for this run. Overrides LLM_PROFILE and the LLM settings already in the process. Gemini uses the LightRAG server.",
+        help=(
+            "LLM family for this run. Replaces LLM_PROFILE, the LLM settings already "
+            "in the process, and LIGHTRAG_MODE. OpenAI runs embedded. Gemini uses the "
+            "LightRAG server, which keeps the model it was started with until recreated."
+        ),
     )
     parser.add_argument(
         "--judge-model",
@@ -117,15 +121,14 @@ async def _run(args: argparse.Namespace) -> None:
         if requested:
             raise SystemExit(f"No questions from the id list were found in {args.dataset}.")
         raise SystemExit("No questions matched the dataset, category, and limit.")
-    if args.model_profile:
-        os.environ["LLM_PROFILE"] = args.model_profile
-        reset_config()
     config = await load_isolated_config(
         Path(args.working_dir),
         args.workspace,
         enable_rerank=False if args.disable_rerank else None,
+        model_profile=args.model_profile,
     )
     configure_logging(config.log_level)
+    _print_model_profile(config)
     if args.ingest_only:
         ingested = await ingest_questions(questions, config=config)
         print(f"Ingested {ingested} unique passages for {len(questions)} questions.")
@@ -152,6 +155,23 @@ async def _run(args: argparse.Namespace) -> None:
     )
     print(f"Wrote {output / 'report.md'}")
     print(f"Timing log: {times_log_path()}")
+
+
+def _print_model_profile(config: LightRAGConfig) -> None:
+    print(
+        "Model profile: "
+        f"{config.llm_profile} | mode={config.lightrag_mode} | "
+        f"binding={config.llm_binding} | "
+        f"cheap={config.llm_model_cheap} | "
+        f"mid={config.llm_model_mid_tier} | "
+        f"high={config.llm_model_high_end}"
+    )
+    if config.is_server_mode:
+        print(
+            "Retrieval uses the LightRAG server at "
+            f"{config.lightrag_server_url}. That process keeps the LLM it was "
+            "started with until the container is recreated."
+        )
 
 
 async def _dataset_path(dataset: str, data: str | None) -> Path:

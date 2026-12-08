@@ -439,13 +439,13 @@ class PlanExecutor:
             retrieved = result.response
             last_references = list(result.references or [])
 
-            with open(f"output_{context.user_query_id}_{node.id}_{time.time()}.txt", "w", encoding="utf-8") as f:
-                f.write(f"User Query ID: {context.user_query_id}\n")
-                f.write(f"Node ID: {node.id}\n")
-                f.write(f"Node Type: {node.node_type}\n")
-                f.write(f"Node Subquery: {grand_search or search}\n")
-                f.write(f"Node Retrieved: {retrieved}\n")
-                f.write(f"Node Last References: {last_references}\n")
+            # with open(f"output_{context.user_query_id}_{node.id}_{time.time()}.txt", "w", encoding="utf-8") as f:
+            #     f.write(f"User Query ID: {context.user_query_id}\n")
+            #     f.write(f"Node ID: {node.id}\n")
+            #     f.write(f"Node Type: {node.node_type}\n")
+            #     f.write(f"Node Subquery: {grand_search or search}\n")
+            #     f.write(f"Node Retrieved: {retrieved}\n")
+            #     f.write(f"Node Last References: {last_references}\n")
 
             if extra_used >= self._max_extra_retrievals:
                 break
@@ -1107,6 +1107,8 @@ def _union_references(groups: list[list[Reference]]) -> list[Reference]:
     seen: set[tuple[str | None, str | None, tuple[str, ...]]] = set()
     merged: list[Reference] = []
     for group in groups:
+        if not group:
+            continue
         for ref in group:
             key = (ref.reference_id, ref.file_path, tuple(ref.content or []))
             if key in seen:

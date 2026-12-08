@@ -21,6 +21,28 @@ LLMProfile = Literal["openai", "gemini"]
 SUPPORTED_EMBEDDED_BINDINGS = frozenset({"openai", "azure_openai", "ollama", "anthropic"})
 SUPPORTED_APP_ENVS = frozenset({"dev", "prod"})
 SUPPORTED_LLM_PROFILES = frozenset({"openai", "gemini"})
+# Settings a profile overlay owns. Cleared before a selected profile is loaded so
+# values already in the process cannot outrank that overlay.
+LLM_PROFILE_ENV_KEYS = (
+    "LIGHTRAG_MODE",
+    "LLM_BINDING",
+    "LLM_BINDING_HOST",
+    "LLM_BINDING_API_KEY",
+    "LLM_MODEL",
+    "LLM_MODEL_CHEAP",
+    "LLM_MODEL_MID_TIER",
+    "LLM_MODEL_HIGH_END",
+    "LLM_TIMEOUT",
+    "MAX_ASYNC_LLM",
+    "OPENAI_LLM_REASONING_EFFORT",
+    "GEMINI_LLM_BINDING",
+    "GEMINI_LLM_BINDING_HOST",
+    "GEMINI_LLM_BINDING_API_KEY",
+    "GEMINI_LLM_MODEL_HIGH_END",
+    "GEMINI_LLM_TIMEOUT",
+    "GEMINI_MAX_ASYNC_LLM",
+    "GEMINI_LLM_THINKING_CONFIG",
+)
 
 
 def resolve_llm_profile(profile: str | None = None) -> LLMProfile:
@@ -413,3 +435,18 @@ def reset_config() -> None:
     """Drop the cached config so the next load reads the current environment."""
     global _config
     _config = None
+
+
+def apply_llm_profile(profile: str) -> LLMProfile:
+    """Select an LLM profile and drop LLM settings already in the process.
+
+    The next ``get_config`` / ``from_env`` reads this profile's overlay.
+    ``reset_config`` only clears the cached object, so the previous profile's
+    variables have to be removed here.
+    """
+    selected = resolve_llm_profile(profile)
+    for key in LLM_PROFILE_ENV_KEYS:
+        os.environ.pop(key, None)
+    os.environ["LLM_PROFILE"] = selected
+    reset_config()
+    return selected

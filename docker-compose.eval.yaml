@@ -84,7 +84,7 @@ services:
       - env/stack/dev/neo4j.env
       - env/stack/dev/milvus.env
       - env/lightrag-config/.env.dev
-      - env/lightrag-config/.env.dev.${LLM_PROFILE:-gemini}
+      - env/lightrag-config/.env.dev.${LLM_PROFILE:-openai}
     environment:
       <<: *container-env
     volumes:

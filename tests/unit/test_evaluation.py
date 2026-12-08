@@ -21,6 +21,7 @@ from lightrag_wrapper.evaluation.runner import (
     SystemRun,
     compare_question,
     isolated_config,
+    load_isolated_config,
 )
 from lightrag_wrapper.llm.usage import TokenUsage, begin_token_usage, take_token_usage, token_usage_from_response
 from lightrag_wrapper.models import QueryMode
@@ -250,8 +251,14 @@ def test_token_usage_is_read_from_the_provider_response():
 def test_isolated_config_does_not_keep_the_production_workspace(tmp_path: Path):
     config = LightRAGConfig(lightrag_mode="server", working_dir="./data/embedded/rag_storage", workspace=None)
     isolated = isolated_config(config, tmp_path / "rag_storage")
-    assert isolated.lightrag_mode == "embedded"
+    assert isolated.lightrag_mode == "server"
     assert isolated.workspace == "evaluation"
+    embedded = isolated_config(
+        LightRAGConfig(lightrag_mode="embedded", working_dir="./data/embedded/rag_storage", workspace="prod"),
+        tmp_path / "rag_storage",
+    )
+    assert embedded.lightrag_mode == "embedded"
+    assert embedded.workspace == "evaluation"
     assert isolated.working_dir == str(tmp_path / "rag_storage")
     assert isolated.save_dag_visual is False
     assert isolated.enable_rerank is True
@@ -851,7 +858,7 @@ async def test_cli_main_writes_the_three_files(tmp_path: Path, monkeypatch):
         seen["judge_model"] = kwargs["judge_model"]
         return [QuestionComparison(question, SystemRun("n", [], 0.2, 1, []), SystemRun("a", [], 0.3, 1, []), None, [])]
 
-    async def _config(path, workspace="evaluation", enable_rerank=None):
+    async def _config(path, workspace="evaluation", enable_rerank=None, model_profile=None):
         return LightRAGConfig(llm_model_cheap="gemini-4-hydrogen")
 
     monkeypatch.delenv("EVAL_JUDGE_MODEL", raising=False)
@@ -892,7 +899,7 @@ async def test_cli_question_id_runs_that_question_only(tmp_path: Path, monkeypat
             for item in questions
         ]
 
-    async def _config(path, workspace="evaluation", enable_rerank=None):
+    async def _config(path, workspace="evaluation", enable_rerank=None, model_profile=None):
         return LightRAGConfig()
 
     monkeypatch.setattr(cli, "compare_questions", _compare)
@@ -944,7 +951,7 @@ async def test_cli_ingest_only_skips_evaluation(tmp_path: Path, monkeypatch, cap
     async def _compare(*args, **kwargs):
         raise AssertionError("evaluation should not run")
 
-    async def _config(path, workspace="evaluation", enable_rerank=None):
+    async def _config(path, workspace="evaluation", enable_rerank=None, model_profile=None):
         return LightRAGConfig()
 
     monkeypatch.setattr(cli, "ingest_questions", _ingest)
@@ -968,8 +975,77 @@ async def test_cli_ingest_only_skips_evaluation(tmp_path: Path, monkeypatch, cap
     )
     await cli._main(args)
     assert seen == ["d2"]
-    assert "Ingested 3 unique passages for 1 questions." in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Ingested 3 unique passages for 1 questions." in output
+    assert "Model profile:" in output
     assert list((tmp_path / "runs").glob("*/report.md")) == []
+
+
+async def test_cli_model_profile_is_passed_to_config(tmp_path: Path, monkeypatch, capsys):
+    from lightrag_wrapper.evaluation import __main__ as cli
+
+    data = tmp_path / "dragon.json"
+    data.write_text(
+        json.dumps([{"id": "d1", "question": "What?", "answer": "18", "domain": "finance", "doc": "The fee is 18."}]),
+        encoding="utf-8",
+    )
+    seen: dict[str, str | None] = {}
+
+    async def _ingest(questions, *, config):
+        return 1
+
+    async def _config(path, workspace="evaluation", enable_rerank=None, model_profile=None):
+        seen["model_profile"] = model_profile
+        return LightRAGConfig(
+            llm_profile="openai",
+            llm_binding="openai",
+            llm_model_cheap="gpt-6-luna",
+            llm_model_mid_tier="gpt-6.1-terra",
+            llm_model_high_end="gpt-6.2-sol",
+            lightrag_mode="embedded",
+        )
+
+    monkeypatch.setattr(cli, "ingest_questions", _ingest)
+    monkeypatch.setattr(cli, "load_isolated_config", _config)
+    monkeypatch.setattr(cli, "configure_logging", lambda level: None)
+    args = cli.build_parser().parse_args(
+        [
+            "--dataset",
+            "dragonball",
+            "--data",
+            str(data),
+            "--limit",
+            "1",
+            "--model-profile",
+            "openai",
+            "--ingest-only",
+            "--output-dir",
+            str(tmp_path / "runs"),
+        ]
+    )
+    await cli._main(args)
+    assert seen["model_profile"] == "openai"
+    output = capsys.readouterr().out
+    assert "Model profile: openai | mode=embedded | binding=openai | cheap=gpt-6-luna" in output
+
+
+async def test_load_isolated_config_rejects_a_profile_that_did_not_load(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(
+        "lightrag_wrapper.evaluation.runner.apply_llm_profile",
+        lambda profile: "openai",
+    )
+
+    async def _gemini():
+        return LightRAGConfig(
+            llm_profile="gemini",
+            llm_binding="gemini",
+            llm_model_cheap="gemini-4-hydrogen",
+            lightrag_mode="server",
+        )
+
+    monkeypatch.setattr("lightrag_wrapper.evaluation.runner.get_config", _gemini)
+    with pytest.raises(RuntimeError, match="--model-profile openai did not load"):
+        await load_isolated_config(tmp_path, model_profile="openai")
 
 
 async def test_ingest_questions_sends_unique_passages(monkeypatch):

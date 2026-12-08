@@ -233,6 +233,7 @@ data/**
 data
 scratchpad
 scatchpad/**
-benchmark/
-benchmark
+benchmark/Eval*
+!benchmark/2026*
+!benchmark/2026*/times.log
 

@@ -1,11 +1,15 @@
+import os
 from pathlib import Path
 
 import pytest
 
 from lightrag_wrapper.config import (
+    LLM_PROFILE_ENV_KEYS,
     LightRAGConfig,
     _apply_dotenv_files,
+    apply_llm_profile,
     get_config,
+    reset_config,
     resolve_app_env,
     resolve_env_files,
     resolve_llm_profile,
@@ -205,3 +209,59 @@ async def test_from_env_and_get_config(tmp_path, monkeypatch):
     first = await get_config()
     second = await get_config()
     assert first is second
+
+
+def _profile_tree(root: Path) -> None:
+    wrapper = root / "env" / "wrapper"
+    lightrag = root / "env" / "lightrag-config"
+    wrapper.mkdir(parents=True)
+    lightrag.mkdir(parents=True)
+    (wrapper / ".env.dev").write_text("LLM_PROFILE=gemini\n", encoding="utf-8")
+    (lightrag / ".env.dev").write_text("", encoding="utf-8")
+    (wrapper / ".env.dev.gemini").write_text(
+        "LLM_BINDING=gemini\nLLM_MODEL_CHEAP=gemini-4-hydrogen\n"
+        "LLM_MODEL_MID_TIER=gemini-4-hydrogen\nLLM_MODEL_HIGH_END=gemini-4-neon\n"
+        "LIGHTRAG_MODE=server\nGEMINI_LLM_MODEL_HIGH_END=gemini-4-neon\n",
+        encoding="utf-8",
+    )
+    (lightrag / ".env.dev.gemini").write_text("LLM_BINDING=gemini\n", encoding="utf-8")
+    (wrapper / ".env.dev.openai").write_text(
+        "LLM_BINDING=openai\nLLM_MODEL_CHEAP=gpt-6-luna\n"
+        "LLM_MODEL_MID_TIER=gpt-6.1-terra\nLLM_MODEL_HIGH_END=gpt-6.2-sol\n"
+        "LIGHTRAG_MODE=embedded\nOPENAI_LLM_REASONING_EFFORT=none\n",
+        encoding="utf-8",
+    )
+    (lightrag / ".env.dev.openai").write_text("LLM_BINDING=openai\n", encoding="utf-8")
+
+
+async def test_apply_llm_profile_replaces_settings_already_in_the_process(tmp_path, monkeypatch):
+    _profile_tree(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("APP_ENV", "dev")
+    for name in ("STACK_ENV_FILE", "WRAPPER_ENV_FILE", "LIGHTRAG_ENV_FILE", "LLM_PROFILE", *LLM_PROFILE_ENV_KEYS):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_PROFILE", "gemini")
+    monkeypatch.setenv("LLM_BINDING", "gemini")
+    monkeypatch.setenv("LLM_MODEL_CHEAP", "gemini-4-hydrogen")
+    monkeypatch.setenv("LIGHTRAG_MODE", "server")
+    monkeypatch.setenv("GEMINI_LLM_MODEL_HIGH_END", "gemini-4-neon")
+    try:
+        assert apply_llm_profile("openai") == "openai"
+        loaded = await LightRAGConfig.from_env()
+        assert loaded.llm_profile == "openai"
+        assert loaded.llm_binding == "openai"
+        assert loaded.llm_model_cheap == "gpt-6-luna"
+        assert loaded.llm_model_mid_tier == "gpt-6.1-terra"
+        assert loaded.llm_model_high_end == "gpt-6.2-sol"
+        assert loaded.lightrag_mode == "embedded"
+        assert os.getenv("GEMINI_LLM_MODEL_HIGH_END") is None
+
+        apply_llm_profile("gemini")
+        switched = await LightRAGConfig.from_env()
+        assert switched.llm_profile == "gemini"
+        assert switched.llm_binding == "gemini"
+        assert switched.llm_model_cheap == "gemini-4-hydrogen"
+        assert switched.lightrag_mode == "server"
+        assert os.getenv("OPENAI_LLM_REASONING_EFFORT") is None
+    finally:
+        reset_config()
