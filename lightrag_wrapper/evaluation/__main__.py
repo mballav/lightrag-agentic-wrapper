@@ -25,11 +25,22 @@ from lightrag_wrapper.query_timing import times_log_path
 
 
 def main() -> None:
-    """CLI entry point."""
+    """Parse CLI arguments and run one evaluation until it finishes.
+
+    LLM clients opened during the run are closed before the process returns.
+    """
     asyncio.run(_main(build_parser().parse_args()))
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the evaluation CLI parser.
+
+    Defaults come from ``EVAL_*`` environment variables when those are set.
+
+    Returns:
+        A parser whose ``--dataset``, ``--data``, ``--limit``, ``--repeat``,
+        ``--question-id``, ``--model-profile``, and related flags select the run.
+    """
     parser = argparse.ArgumentParser(description="Compare native LightRAG with the agentic pipeline.")
     parser.add_argument("--dataset", default=os.getenv("EVAL_DATASET", "dragonball"))
     parser.add_argument("--data", default=os.getenv("EVAL_DATA"))
@@ -93,6 +104,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _main(args: argparse.Namespace) -> None:
+    """Run the evaluation and always close LiteLLM clients afterward.
+
+    Args:
+        args: Parsed CLI arguments.
+    """
     try:
         await _run(args)
     finally:
@@ -100,6 +116,19 @@ async def _main(args: argparse.Namespace) -> None:
 
 
 async def _run(args: argparse.Namespace) -> None:
+    """Load questions, ingest or compare them, and write the report.
+
+    ``--ingest-only`` indexes the selected passages and returns. Otherwise
+    each question is compared ``--repeat`` times and the report is written
+    under a timestamped directory.
+
+    Args:
+        args: Parsed CLI arguments.
+
+    Raises:
+        SystemExit: If no questions match, the dataset file is missing, or
+            ``--repeat`` is less than 1.
+    """
     data_path = await _dataset_path(args.dataset, args.data)
     loaded = load_dataset(args.dataset, data_path)
     requested = parse_question_ids(args.question_id)
@@ -158,6 +187,11 @@ async def _run(args: argparse.Namespace) -> None:
 
 
 def _print_model_profile(config: LightRAGConfig) -> None:
+    """Print the model profile and, in server mode, the server URL.
+
+    Args:
+        config: Configuration selected for this run.
+    """
     print(
         "Model profile: "
         f"{config.llm_profile} | mode={config.lightrag_mode} | "
@@ -175,6 +209,20 @@ def _print_model_profile(config: LightRAGConfig) -> None:
 
 
 async def _dataset_path(dataset: str, data: str | None) -> Path:
+    """Resolve the dataset file, downloading DRAGONBall when needed.
+
+    Args:
+        dataset: Dataset name. Only ``dragonball`` can be downloaded.
+        data: Explicit file path. ``None`` uses the cached or downloaded
+            DRAGONBall file.
+
+    Returns:
+        The dataset file path.
+
+    Raises:
+        SystemExit: If an explicit file is missing, a non-DRAGONBall dataset
+            has no ``--data`` path, or the download fails.
+    """
     if data:
         path = Path(data)
         if not path.is_file():
@@ -195,6 +243,16 @@ async def _dataset_path(dataset: str, data: str | None) -> Path:
 
 
 def _bool_env(name: str, default: bool) -> bool:
+    """Read a boolean environment variable.
+
+    Args:
+        name: Variable name.
+        default: Value used when the variable is unset or blank.
+
+    Returns:
+        ``True`` for ``1``, ``true``, ``yes``, or ``on``. Any other non-blank
+        value is ``False``.
+    """
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -202,6 +260,18 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 def _int_env(name: str, default: int) -> int:
+    """Read an integer environment variable.
+
+    Args:
+        name: Variable name.
+        default: Value used when the variable is unset or blank.
+
+    Returns:
+        The parsed integer.
+
+    Raises:
+        ValueError: If the variable is set and is not an integer.
+    """
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default

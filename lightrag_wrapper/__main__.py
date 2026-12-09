@@ -9,6 +9,11 @@ from lightrag_wrapper.log import configure_logging, uvicorn_log_config
 
 
 def main() -> None:
+    """Load configuration and serve the wrapper API until the process stops.
+
+    Logging is configured before uvicorn starts. Uvicorn does not reload on
+    file changes.
+    """
     config = asyncio.run(get_config())
     configure_logging(config.log_level)
     uvicorn.run(

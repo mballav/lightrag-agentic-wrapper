@@ -19,11 +19,24 @@ logger = get_logger(__name__)
 
 
 class Base(DeclarativeBase):
-    """SQLAlchemy base for wrapper-owned tables."""
+    """Declares the SQLAlchemy registry for wrapper-owned tables.
+
+    Subclasses become mapped tables. ``PlanCache`` creates them on open.
+    There are no columns on this class itself.
+    """
 
 
 class DecomposerPlanRow(Base):
-    """One stored plan. The primary key is the rewritten query."""
+    """Stores one decomposer plan keyed by the rewritten query.
+
+    Attributes:
+        rewritten_query: Primary key. The exact stripped query text.
+        plan: JSON list of plan nodes, stored as JSONB on PostgreSQL.
+        created_at: UTC time the row was inserted. Not updated on conflict.
+
+    A duplicate primary key leaves the first row in place. Rows are not
+    updated or expired.
+    """
 
     __tablename__ = "decomposer_plan_cache"
 
@@ -40,14 +53,34 @@ class DecomposerPlanRow(Base):
 
 
 class PlanCache:
-    """Fetch and store decomposer plans in Postgres."""
+    """Fetches and stores decomposer plans in Postgres.
+
+    The cache has no public attributes. The engine and session factory are
+    fixed at construction. ``get`` treats a blank key, a missing row, and an
+    unreadable payload as a miss. ``put`` ignores a duplicate key instead of
+    replacing the stored plan.
+    """
 
     def __init__(self, engine: AsyncEngine) -> None:
+        """Bind the cache to an async SQLAlchemy engine.
+
+        Args:
+            engine: Async engine for the wrapper Postgres database. The caller
+                owns creation. ``aclose`` disposes it.
+        """
         self._engine = engine
         self._sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     async def get(self, rewritten_query: str) -> list[QueryPlanNode] | None:
-        """Return the stored plan for this rewritten query, or None on a miss."""
+        """Return the stored plan for this rewritten query.
+
+        Args:
+            rewritten_query: Cache key. Leading and trailing space is ignored.
+                A blank key is a miss.
+
+        Returns:
+            The stored nodes, or ``None`` on a miss or an unreadable payload.
+        """
         key = rewritten_query.strip()
         if not key:
             return None
@@ -62,7 +95,15 @@ class PlanCache:
             return None
 
     async def put(self, rewritten_query: str, nodes: list[QueryPlanNode]) -> None:
-        """Store a plan under the rewritten query. A duplicate key leaves the first row."""
+        """Store a plan under the rewritten query.
+
+        A duplicate key leaves the first row in place. A blank key or an empty
+        node list is ignored.
+
+        Args:
+            rewritten_query: Cache key. Leading and trailing space is ignored.
+            nodes: Plan nodes. They are stored with their camelCase aliases.
+        """
         key = rewritten_query.strip()
         if not key or not nodes:
             return
@@ -75,10 +116,20 @@ class PlanCache:
                 await session.rollback()
 
     async def aclose(self) -> None:
+        """Dispose the async engine and its connection pool."""
         await self._engine.dispose()
 
 
 def _database_url(config: LightRAGConfig) -> URL:
+    """Build the async Postgres URL used by the plan cache.
+
+    Args:
+        config: Settings whose Postgres host, port, user, password, and
+            database are used. A missing password becomes an empty string.
+
+    Returns:
+        A ``postgresql+asyncpg`` URL.
+    """
     return URL.create(
         "postgresql+asyncpg",
         username=config.postgres_user,
@@ -90,7 +141,18 @@ def _database_url(config: LightRAGConfig) -> URL:
 
 
 async def open_plan_cache(config: LightRAGConfig) -> PlanCache:
-    """Connect and create the plan table when it is not already there."""
+    """Connect and create the plan table when it is not already there.
+
+    Args:
+        config: Postgres settings for the cache database.
+
+    Returns:
+        An open cache. The caller must ``aclose`` it.
+
+    Raises:
+        Exception: Any connection or DDL error. The engine is disposed before
+            the error propagates.
+    """
     engine = create_async_engine(_database_url(config), pool_pre_ping=True)
     try:
         async with engine.begin() as connection:

@@ -128,6 +128,14 @@ async def close_llm_clients() -> None:
 
 
 def _import_litellm() -> Any:
+    """Import LiteLLM and apply the process-wide tracing callback.
+
+    Returns:
+        The LiteLLM module.
+
+    Raises:
+        LLMServiceError: If LiteLLM is not installed.
+    """
     try:
         import litellm
         apply_litellm_tracing(litellm)
@@ -148,6 +156,14 @@ def gemini_chat_api_base(api_base: str | None) -> str:
     ``{api_base}/models/{model}:generateContent``. The Google service root
     has no version, so that request 404s. ``/v1beta`` is the root the
     LightRAG server uses for the same models.
+
+    Args:
+        api_base: Configured Gemini host. Blank values use the public
+            ``v1beta`` root. A non-Google host is returned unchanged. A Google
+            host with an empty path gets ``/v1beta`` appended.
+
+    Returns:
+        The API base LiteLLM should call.
     """
     root = f"https://{_GEMINI_API_HOST}/v1beta"
     if api_base is None or not api_base.strip():
@@ -162,7 +178,20 @@ def gemini_chat_api_base(api_base: str | None) -> str:
 
 
 def resolve_litellm_model(binding: str, model: str) -> str:
-    """Map wrapper binding + model name to a LiteLLM model id."""
+    """Map a wrapper binding and model name to a LiteLLM model id.
+
+    Args:
+        binding: Provider name such as ``openai``, ``azure_openai``, ``ollama``,
+            or ``gemini``.
+        model: Bare model name, or a name that already contains ``/``.
+
+    Returns:
+        The LiteLLM model id. A name that already contains ``/`` is returned
+        unchanged. Unknown providers are returned without a prefix.
+
+    Raises:
+        LLMServiceError: If ``model`` is empty.
+    """
     cleaned = model.strip()
     if not cleaned:
         raise LLMServiceError("model must be a non-empty string")
@@ -182,6 +211,15 @@ def resolve_litellm_model(binding: str, model: str) -> str:
 
 
 def _is_retryable(exc: BaseException) -> bool:
+    """Report whether an exception should be retried.
+
+    Args:
+        exc: Exception raised by LiteLLM or the transport.
+
+    Returns:
+        ``True`` for known transient exception types, HTTP 429, and HTTP 500
+        and above.
+    """
     name = type(exc).__name__
     if name in _RETRYABLE_TYPE_NAMES:
         return True
@@ -192,12 +230,29 @@ def _is_retryable(exc: BaseException) -> bool:
 
 
 def _status_code(exc: BaseException) -> int | None:
+    """Read an integer HTTP status from an exception.
+
+    Args:
+        exc: Exception that may carry ``status_code``.
+
+    Returns:
+        The status code, or ``None`` when it is missing or not an integer.
+    """
     status = getattr(exc, "status_code", None)
     return status if isinstance(status, int) else None
 
 
 def _embedding_vectors(response: Any) -> list[list[float]]:
-    """Normalize a LiteLLM embedding response into a list of vectors."""
+    """Normalize a LiteLLM embedding response into a list of vectors.
+
+    Args:
+        response: A NumPy array, a list of numbers or vectors, or an object or
+            mapping with a ``data`` sequence of embedding items.
+
+    Returns:
+        One vector per input. An empty or unrecognized payload becomes an
+        empty list.
+    """
     if isinstance(response, np.ndarray):
         return response.tolist()
     if isinstance(response, list):
@@ -225,7 +280,18 @@ def _embedding_vectors(response: Any) -> list[list[float]]:
 
 
 class LLMService:
-    """Delegate any LLM request to a configured provider via LiteLLM."""
+    """Sends LLM requests to the configured provider through LiteLLM.
+
+    There are no public instance attributes. Model ids are exposed by the
+    ``model_cheap``, ``model_mid_tier``, ``model_high_end``, and
+    ``embedding_model`` properties. Credentials, timeouts, and the retry
+    policy are fixed at construction.
+
+    A Gemini profile routes high-end calls to the Gemini binding and limits
+    them with a semaphore created on first use. Cheap and mid-tier calls keep
+    the primary binding. Every operation shares one tenacity retry policy.
+    LiteLLM's own retry count is forced to zero so retries are not doubled.
+    """
 
     def __init__(
         self,
@@ -249,6 +315,35 @@ class LLMService:
         embedding_api_key: str | None = None,
         embedding_api_base: str | None = None,
     ) -> None:
+        """Copy provider settings from explicit arguments or from ``config``.
+
+        An explicit argument wins over the matching config field. When both
+        are omitted, OpenAI-shaped defaults are used. A Gemini profile takes
+        high-end model, key, host, timeout, and concurrency from the Gemini
+        fields on ``config``.
+
+        Args:
+            config: Wrapper settings. ``None`` uses the built-in defaults and
+                the explicit arguments.
+            model_cheap: Cheap chat model name before the provider prefix.
+            model_mid_tier: Mid-tier chat model name before the provider prefix.
+            model_high_end: High-end chat model name before the provider prefix.
+            embedding_model: Embedding model name before the provider prefix.
+            api_key: API key for chat calls.
+            api_base: API base URL for chat calls.
+            api_version: Azure OpenAI API version.
+            timeout: Timeout in seconds for calls that are not high-end Gemini.
+            num_retries: Attempts for each call, including the first.
+            retry_strategy: ``exponential_backoff_retry`` or ``constant_retry``.
+            retry_min_wait: Minimum backoff wait in seconds.
+            retry_max_wait: Maximum backoff wait in seconds.
+            drop_params: Whether LiteLLM drops unsupported OpenAI parameters.
+            binding: Provider name for cheap and mid-tier chat calls.
+            embedding_binding: Provider name for embeddings.
+            embedding_api_key: API key for embeddings. Falls back to the chat key.
+            embedding_api_base: API base URL for embeddings. Falls back to the
+                chat base URL.
+        """
         self._config = config
         self._binding = binding or (config.llm_binding if config else "openai")
         self._embedding_binding = embedding_binding or (
@@ -334,6 +429,14 @@ class LLMService:
         self._litellm: Any | None = None
 
     def _litellm_mod(self) -> Any:
+        """Import LiteLLM once and apply the shared drop-params setting.
+
+        Returns:
+            The LiteLLM module.
+
+        Raises:
+            LLMServiceError: If LiteLLM is not installed.
+        """
         if self._litellm is None:
             litellm = _import_litellm()
             if self._drop_params:
@@ -343,22 +446,48 @@ class LLMService:
 
     @classmethod
     async def from_env(cls) -> LLMService:
+        """Build a service from the process-wide configuration.
+
+        Returns:
+            A service whose settings come from ``get_config``.
+        """
         return cls(await get_config())
 
     @property
     def model_cheap(self) -> str:
+        """Return the cheap chat model id with its LiteLLM provider prefix.
+
+        Returns:
+            A model id such as ``openai/gpt-6-luna``.
+        """
         return resolve_litellm_model(self._binding, self._model_cheap)
 
     @property
     def model_mid_tier(self) -> str:
+        """Return the mid-tier chat model id with its LiteLLM provider prefix.
+
+        Returns:
+            A model id such as ``openai/gpt-6.1-terra``.
+        """
         return resolve_litellm_model(self._binding, self._model_mid_tier)
 
     @property
     def model_high_end(self) -> str:
+        """Return the high-end chat model id with its LiteLLM provider prefix.
+
+        Returns:
+            The Gemini high-end id when this service was built for a Gemini
+            profile, otherwise the primary high-end id.
+        """
         return resolve_litellm_model(self._high_end_binding, self._model_high_end)
 
     @property
     def embedding_model(self) -> str:
+        """Return the embedding model id with its LiteLLM provider prefix.
+
+        Returns:
+            A model id such as ``openai/text-embedding-3-small``.
+        """
         return resolve_litellm_model(self._embedding_binding, self._embedding_model)
 
     # ------------------------------------------------------------------
@@ -375,7 +504,26 @@ class LLMService:
         stream: bool = False,
         **kwargs: Any,
     ) -> Any:
-        """Chat completion (``litellm.acompletion``)."""
+        """Run a chat completion through ``litellm.acompletion``.
+
+        Builds a message list from ``prompt`` and ``system`` when ``messages``
+        is omitted. The call then goes through ``invoke``, including retries.
+
+        Args:
+            messages: Chat messages. Used as-is when provided.
+            prompt: User text used when ``messages`` is omitted.
+            system: Optional system text placed before ``prompt``.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            stream: Whether LiteLLM should stream the completion.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM completion response, or a stream when ``stream`` is set.
+
+        Raises:
+            LLMServiceError: If neither messages nor a prompt is given, the
+                operation is unknown, or the call fails after retries.
+        """
         resolved = list(messages) if messages is not None else []
         if not resolved:
             if prompt is None:
@@ -401,7 +549,19 @@ class LLMService:
         model: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Legacy text completion (``litellm.atext_completion``)."""
+        """Run a legacy text completion through ``litellm.atext_completion``.
+
+        Args:
+            prompt: Completion prompt.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM text-completion response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke(
             "text_completion",
             prompt=prompt,
@@ -416,7 +576,24 @@ class LLMService:
         model: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Create embeddings (``litellm.aembedding``)."""
+        """Create embeddings through ``litellm.aembedding``.
+
+        The embedding model and embedding credentials are used even when
+        ``model`` is passed. ``model`` is accepted so callers share the chat
+        helper signature, and it is not forwarded.
+
+        Args:
+            input: One text or a sequence of texts.
+            model: Unused. Kept so call sites can pass a model keyword.
+            **kwargs: Provider parameters. ``api_key`` and ``api_base`` override
+                the embedding credentials.
+
+        Returns:
+            The LiteLLM embedding response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke(
             "embedding",
             input=input,
@@ -427,15 +604,67 @@ class LLMService:
         )
 
     async def generate_image(self, prompt: str, *, model: str | None = None, **kwargs: Any) -> Any:
+        """Generate an image through ``litellm.aimage_generation``.
+
+        Args:
+            prompt: Image description.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM image-generation response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke("image_generation", prompt=prompt, model=model, **kwargs)
 
     async def edit_image(self, *, model: str | None = None, **kwargs: Any) -> Any:
+        """Edit an image through ``litellm.aimage_edit``.
+
+        Args:
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters, including the source image, forwarded
+                to LiteLLM.
+
+        Returns:
+            The LiteLLM image-edit response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke("image_edit", model=model, **kwargs)
 
     async def vary_image(self, *, model: str | None = None, **kwargs: Any) -> Any:
+        """Create an image variation through ``litellm.aimage_variation``.
+
+        Args:
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters, including the source image, forwarded
+                to LiteLLM.
+
+        Returns:
+            The LiteLLM image-variation response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke("image_variation", model=model, **kwargs)
 
     async def transcribe(self, file: Any, *, model: str | None = None, **kwargs: Any) -> Any:
+        """Transcribe audio through ``litellm.atranscription``.
+
+        Args:
+            file: Audio file object accepted by LiteLLM.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM transcription response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke("transcription", file=file, model=model, **kwargs)
 
     async def speech(
@@ -446,6 +675,20 @@ class LLMService:
         model: str | None = None,
         **kwargs: Any,
     ) -> Any:
+        """Synthesize speech through ``litellm.aspeech``.
+
+        Args:
+            input: Text to speak.
+            voice: Provider voice name.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM speech response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke(
             "speech",
             input=input,
@@ -462,6 +705,20 @@ class LLMService:
         model: str | None = None,
         **kwargs: Any,
     ) -> Any:
+        """Rerank documents through ``litellm.arerank``.
+
+        Args:
+            query: Query the documents are ranked against.
+            documents: Document texts.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM rerank response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke(
             "rerank",
             query=query,
@@ -471,10 +728,34 @@ class LLMService:
         )
 
     async def moderate(self, input: str | Sequence[str], *, model: str | None = None, **kwargs: Any) -> Any:
+        """Classify text through ``litellm.amoderation``.
+
+        Args:
+            input: One text or a sequence of texts.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM moderation response.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke("moderation", input=input, model=model, **kwargs)
 
     async def responses(self, *, model: str | None = None, **kwargs: Any) -> Any:
-        """OpenAI Responses API (``litellm.aresponses``)."""
+        """Call the OpenAI Responses API through ``litellm.aresponses``.
+
+        Args:
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            **kwargs: Provider parameters forwarded to LiteLLM.
+
+        Returns:
+            The LiteLLM responses-API result.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         return await self.invoke("responses", model=model, **kwargs)
 
     # ------------------------------------------------------------------
@@ -490,7 +771,28 @@ class LLMService:
         history_messages: Sequence[Mapping[str, Any]] | None = None,
         **kwargs: Any,
     ) -> str | AsyncIterator[str]:
-        """LightRAG-compatible chat call returning plain text (or a text stream)."""
+        """Run a LightRAG-compatible chat call and return plain text.
+
+        Drops LightRAG-only keyword arguments, asks for JSON when the call is
+        a keyword or entity extraction, and records response time and token
+        usage for a non-streaming result.
+
+        Args:
+            prompt: User prompt.
+            model: Model id or bare model name. ``None`` uses the cheap model.
+            system_prompt: Optional system message.
+            history_messages: Earlier messages placed before the user prompt.
+            **kwargs: LightRAG and LiteLLM parameters. ``stream`` selects a
+                text iterator. ``enable_cot`` includes reasoning text when the
+                visible content is empty.
+
+        Returns:
+            The completion text, or an async iterator of text chunks when
+            ``stream`` is set.
+
+        Raises:
+            LLMServiceError: If the completion fails after retries.
+        """
         enable_cot = bool(kwargs.get("enable_cot", False))
         call_kwargs = self._normalize_lightrag_completion_kwargs(kwargs)
         stream = bool(call_kwargs.get("stream"))
@@ -516,7 +818,26 @@ class LLMService:
         embedding_dim: int | None = None,
         **kwargs: Any,
     ) -> np.ndarray:
-        """LightRAG-compatible embedding call returning a float32 ndarray."""
+        """Embed texts and return a float32 array for the LightRAG SDK.
+
+        LightRAG-only keyword arguments are dropped. ``embedding_dim`` is
+        forwarded as ``dimensions`` when the caller asks for a specific size.
+
+        Args:
+            texts: Texts to embed.
+            embedding_dim: Requested vector length. ``None`` lets the provider
+                choose. Also used as the width of an empty result.
+            **kwargs: Extra embedding parameters. Known LightRAG-only keys are
+                removed before the call.
+
+        Returns:
+            A float32 array of shape ``(len(texts), dimensions)``. An empty
+            provider response becomes a zero-width or ``embedding_dim``-wide
+            array with no rows.
+
+        Raises:
+            LLMServiceError: If the embedding call fails after retries.
+        """
         call_kwargs = {
             key: value
             for key, value in kwargs.items()
@@ -532,7 +853,13 @@ class LLMService:
         return np.array(vectors, dtype=np.float32)
 
     def as_lightrag_llm_func(self) -> Callable[..., Awaitable[Any]]:
-        """Return an ``llm_model_func`` suitable for the LightRAG SDK."""
+        """Return an ``llm_model_func`` suitable for the LightRAG SDK.
+
+        Returns:
+            An async function with LightRAG's ``(prompt, system_prompt,
+            history_messages, **kwargs)`` signature. It always calls the cheap
+            model through ``complete_prompt``.
+        """
 
         async def llm_model_func(
             prompt: str,
@@ -540,6 +867,20 @@ class LLMService:
             history_messages: list | None = None,
             **kwargs: Any,
         ) -> Any:
+            """Call the cheap model with LightRAG's completion signature.
+
+            Args:
+                prompt: User prompt.
+                system_prompt: Optional system message.
+                history_messages: Earlier messages.
+                **kwargs: LightRAG and LiteLLM parameters.
+
+            Returns:
+                Completion text, or a text stream when ``stream`` is set.
+
+            Raises:
+                LLMServiceError: If the completion fails after retries.
+            """
             return await self.complete_prompt(
                 prompt,
                 model=self.model_cheap,
@@ -558,7 +899,23 @@ class LLMService:
         model_name: str | None = None,
         send_dimensions: bool = False,
     ) -> Any:
-        """Return an ``EmbeddingFunc`` suitable for the LightRAG SDK."""
+        """Return an ``EmbeddingFunc`` suitable for the LightRAG SDK.
+
+        Args:
+            embedding_dim: Vector length stored on the LightRAG embedding func.
+            max_token_size: Maximum tokens LightRAG will send per text.
+            model_name: Unused. The configured embedding model name is stored
+                on the returned func.
+            send_dimensions: When ``True``, a caller-supplied ``embedding_dim``
+                keyword is forwarded to the provider as ``dimensions``.
+
+        Returns:
+            A LightRAG ``EmbeddingFunc`` whose callable embeds through this
+            service.
+
+        Raises:
+            LLMServiceError: If ``lightrag-hku`` is not installed.
+        """
         try:
             from lightrag.utils import EmbeddingFunc
         except ImportError as exc:
@@ -567,6 +924,19 @@ class LLMService:
             ) from exc
 
         async def _embed(texts: list[str], **kwargs: Any) -> np.ndarray:
+            """Embed texts for the LightRAG embedding function.
+
+            Args:
+                texts: Texts to embed.
+                **kwargs: Extra embedding parameters. ``embedding_dim`` is
+                    forwarded only when ``send_dimensions`` is set.
+
+            Returns:
+                A float32 array of embedding vectors.
+
+            Raises:
+                LLMServiceError: If the embedding call fails after retries.
+            """
             dim = kwargs.pop("embedding_dim", None)
             return await self.embed_texts(
                 texts,
@@ -586,9 +956,22 @@ class LLMService:
         """Dispatch any supported LLM request by operation name.
 
         ``operation`` may be a friendly alias (``completion``, ``embedding``,
-        …) or a raw LiteLLM async attribute (``acompletion``, ``aembedding``,
-        …). Extra kwargs are forwarded unchanged so callers can send any
-        provider-specific parameter LiteLLM accepts.
+        and the other names in ``_OPERATION_ALIASES``) or a raw LiteLLM async
+        attribute (``acompletion``, ``aembedding``, and so on). Extra kwargs
+        are prepared, then forwarded so callers can send provider-specific
+        parameters LiteLLM accepts.
+
+        Args:
+            operation: Friendly alias or LiteLLM callable name.
+            **kwargs: Arguments for that LiteLLM callable. Model, credentials,
+                timeout, and retry settings are filled in when omitted.
+
+        Returns:
+            The LiteLLM result for the operation.
+
+        Raises:
+            LLMServiceError: If the operation name is unknown, LiteLLM is not
+                installed, or the call fails after retries.
         """
         litellm = self._litellm_mod()
         attr_name = _OPERATION_ALIASES.get(operation.strip().lower(), operation.strip())
@@ -612,6 +995,18 @@ class LLMService:
     # ------------------------------------------------------------------
 
     def _normalize_lightrag_completion_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Remove LightRAG-only completion arguments and set JSON mode.
+
+        Keyword extraction and entity extraction request a JSON object when
+        the caller did not already set ``response_format``. ``enable_cot`` is
+        removed because this service handles it after the response returns.
+
+        Args:
+            kwargs: Raw keyword arguments from a LightRAG LLM call.
+
+        Returns:
+            Arguments safe to forward to LiteLLM.
+        """
         prepared = dict(kwargs)
         keyword_extraction = bool(prepared.pop("keyword_extraction", False))
         entity_extraction = bool(prepared.pop("entity_extraction", False))
@@ -630,6 +1025,18 @@ class LLMService:
         return prepared
 
     def _extract_completion_text(self, response: Any, *, enable_cot: bool) -> str:
+        """Read the assistant text from a completion response.
+
+        Args:
+            response: A string or a LiteLLM completion. A response with no
+                choices is stringified.
+            enable_cot: When ``True`` and the visible content is empty, reasoning
+                text is wrapped in ``<think>`` tags.
+
+        Returns:
+            The assistant text. A ``length`` finish reason is returned as
+            LightRAG's ``TruncatedResponse`` when that type can be imported.
+        """
         if isinstance(response, str):
             return response
 
@@ -663,6 +1070,16 @@ class LLMService:
         *,
         enable_cot: bool,
     ) -> AsyncIterator[str]:
+        """Yield text chunks from a streaming completion.
+
+        Args:
+            response: Async iterable of LiteLLM completion chunks.
+            enable_cot: When ``True``, reasoning deltas are wrapped in one
+                ``<think>`` span before the following content.
+
+        Yields:
+            Text chunks in arrival order. Chunks without choices are skipped.
+        """
         cot_opened = False
         async for chunk in response:
             choices = getattr(chunk, "choices", None) or []
@@ -689,6 +1106,20 @@ class LLMService:
             yield "</think>"
 
     def _resolve_litellm_callable(self, litellm: Any, attr_name: str) -> Any | None:
+        """Find a LiteLLM callable that is not a top-level attribute.
+
+        Responses and image helpers are imported from their submodules when
+        the requested name matches. Import failures are ignored so an older
+        LiteLLM build can still expose the attribute on the package.
+
+        Args:
+            litellm: Imported LiteLLM module.
+            attr_name: Callable name, such as ``aresponses`` or ``aimage_edit``.
+
+        Returns:
+            A callable, or ``None`` when neither a submodule nor the package
+            attribute provides one.
+        """
         candidates: list[Any] = []
         if attr_name in {"aresponses", "responses"}:
             try:
@@ -724,6 +1155,23 @@ class LLMService:
         return getattr(litellm, attr_name, None)
 
     def _prepare_kwargs(self, operation: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Fill model, credentials, timeout, and tracing for one LiteLLM call.
+
+        A missing model becomes the embedding model for ``aembedding`` and the
+        cheap chat model otherwise. A bare model name receives its provider
+        prefix. LiteLLM's own retry counters are set to zero because this
+        service owns the retry loop. A high-end model is rewritten to the
+        configured high-end id and, for Gemini, receives the Gemini key, host,
+        and timeout. Cheap and mid-tier Gemini calls set ``thinking_level`` to
+        ``low``. Gemini chat calls then pass through ``gemini_chat_api_base``.
+
+        Args:
+            operation: Resolved LiteLLM attribute name, such as ``acompletion``.
+            kwargs: Caller arguments.
+
+        Returns:
+            The arguments that will be passed to LiteLLM.
+        """
         prepared = dict(kwargs)
 
         if "model" not in prepared or prepared["model"] is None:
@@ -794,12 +1242,30 @@ class LLMService:
         return prepared
 
     def _is_high_end_model(self, model: object) -> bool:
+        """Report whether a model id is this service's high-end model.
+
+        Args:
+            model: Model id or bare name. Non-strings are not high-end.
+
+        Returns:
+            ``True`` when ``model`` matches the configured high-end name or its
+            prefixed LiteLLM id.
+        """
         if not isinstance(model, str):
             return False
         cleaned = model.strip()
         return cleaned == self._model_high_end or cleaned == self.model_high_end
 
     def _uses_cheap_or_mid_tier(self, model: object) -> bool:
+        """Report whether a model id is the cheap or mid-tier model.
+
+        Args:
+            model: Model id or bare name. Non-strings do not match.
+
+        Returns:
+            ``True`` when ``model`` matches either configured name or its
+            prefixed LiteLLM id.
+        """
         if not isinstance(model, str):
             return False
         cleaned = model.strip()
@@ -811,6 +1277,12 @@ class LLMService:
         }
 
     def _high_end_limiter(self) -> asyncio.Semaphore:
+        """Return the semaphore that limits concurrent high-end calls.
+
+        Returns:
+            A semaphore created on first use. Its size is the configured
+            high-end concurrency, and at least one.
+        """
         if self._high_end_slots is None:
             self._high_end_slots = asyncio.Semaphore(max(1, self._high_end_max_async))
         return self._high_end_slots
@@ -821,6 +1293,19 @@ class LLMService:
         fn: Callable[..., Any],
         kwargs: dict[str, Any],
     ) -> Any:
+        """Run one prepared call, limiting concurrency for high-end models.
+
+        Args:
+            operation: LiteLLM operation name, used in error messages.
+            fn: LiteLLM callable.
+            kwargs: Arguments already prepared by ``_prepare_kwargs``.
+
+        Returns:
+            The LiteLLM result.
+
+        Raises:
+            LLMServiceError: If the call fails after retries.
+        """
         if self._is_high_end_model(kwargs.get("model")):
             async with self._high_end_limiter():
                 return await self._execute_attempt(operation, fn, kwargs)
@@ -832,6 +1317,26 @@ class LLMService:
         fn: Callable[..., Any],
         kwargs: dict[str, Any],
     ) -> Any:
+        """Call LiteLLM with this service's retry policy.
+
+        Exponential backoff waits between ``retry_min_wait`` and
+        ``retry_max_wait``. Constant retry waits zero seconds. Only exceptions
+        accepted by ``_is_retryable`` are retried. ``LLMServiceError`` is not
+        wrapped again.
+
+        Args:
+            operation: LiteLLM operation name, used in error messages.
+            fn: LiteLLM callable. Both async and sync callables are awaited
+                when they return an awaitable.
+            kwargs: Arguments for ``fn``.
+
+        Returns:
+            The LiteLLM result.
+
+        Raises:
+            LLMServiceError: If every attempt fails, or the retry loop ends
+                without a result.
+        """
         attempts = max(1, self._num_retries)
 
         if self._retry_strategy == "exponential_backoff_retry":
@@ -874,6 +1379,11 @@ class LLMService:
         )
 
     def _log_retry(self, retry_state: tenacity.RetryCallState) -> None:
+        """Log one retry before tenacity sleeps.
+
+        Args:
+            retry_state: Tenacity state for the attempt that just failed.
+        """
         exc = retry_state.outcome.exception() if retry_state.outcome else None
         logger.warning(
             "Retrying LLM call",
@@ -888,7 +1398,16 @@ _llm_service: LLMService | None = None
 
 
 async def get_llm_service(config: LightRAGConfig | None = None) -> LLMService:
-    """Return a process-wide LLMService (created on first use)."""
+    """Return a process-wide LLM service, creating it on first use.
+
+    Args:
+        config: Settings for the first instance. Later calls ignore this
+            argument and return the cached service. ``None`` loads the
+            process configuration.
+
+    Returns:
+        The cached ``LLMService``.
+    """
     global _llm_service
     if _llm_service is None:
         _llm_service = LLMService(config or await get_config())

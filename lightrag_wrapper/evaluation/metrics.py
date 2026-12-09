@@ -11,7 +11,15 @@ from lightrag_wrapper.llm.usage import TokenUsage
 
 
 def percentile(values: list[float], fraction: float) -> float | None:
-    """Linear percentile. ``fraction`` is between 0 and 1."""
+    """Return a linear percentile.
+
+    Args:
+        values: Sample values. They are sorted inside the function.
+        fraction: Percentile position between 0 and 1.
+
+    Returns:
+        The interpolated value, or ``None`` when ``values`` is empty.
+    """
     if not values:
         return None
     ordered = sorted(values)
@@ -25,7 +33,15 @@ def percentile(values: list[float], fraction: float) -> float | None:
 
 
 def win_rates(winners: list[str]) -> dict[str, float]:
-    """Shares of agentic, native, and tie outcomes. Empty input is all zero."""
+    """Return the shares of agentic, native, and tie outcomes.
+
+    Args:
+        winners: Outcome labels.
+
+    Returns:
+        Shares that sum to 1 when ``winners`` is non-empty. Empty input is all
+        zero.
+    """
     total = len(winners)
     if total == 0:
         return {"agentic": 0.0, "native": 0.0, "tie": 0.0}
@@ -37,7 +53,16 @@ def win_rates(winners: list[str]) -> dict[str, float]:
 
 
 def category_win_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
-    """Overall win rates grouped by dataset category."""
+    """Return overall win rates grouped by dataset category.
+
+    Args:
+        rows: Question records with ``winners`` and optional ``category``.
+            Rows with an error or no overall winner are skipped. A missing
+            category is ``uncategorized``.
+
+    Returns:
+        Category to the agentic, native, and tie shares, in category order.
+    """
     grouped: dict[str, list[str]] = defaultdict(list)
     for row in rows:
         winner = (row.get("winners") or {}).get("Overall")
@@ -48,7 +73,14 @@ def category_win_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]
 
 
 def criterion_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
-    """Win rates for each criterion, using rows that have a judgment."""
+    """Return win rates for each criterion.
+
+    Args:
+        rows: Question records. Rows with an error or no judgment are skipped.
+
+    Returns:
+        Criterion name to the agentic, native, and tie shares.
+    """
     rates: dict[str, dict[str, float]] = {}
     for name in CRITERIA:
         winners = [
@@ -61,7 +93,18 @@ def criterion_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
 
 
 def retrieval_hit(references: list[Any], supporting: tuple[Passage, ...]) -> bool | None:
-    """True when a retrieved reference contains a supporting passage."""
+    """Report whether a retrieved reference contains a supporting passage.
+
+    Args:
+        references: Citation mappings or objects with ``file_path`` and
+            ``content``.
+        supporting: Labeled evidence passages.
+
+    Returns:
+        ``True`` when a supporting title or a 40-character snippet appears in
+        the retrieved text. ``False`` when nothing matches. ``None`` when there
+        is no supporting passage to look for.
+    """
     if not supporting:
         return None
     blob = _reference_blob(references).casefold()
@@ -81,7 +124,20 @@ def estimate_cost(
     usages: list[TokenUsage],
     prices: dict[str, dict[str, float]],
 ) -> dict[str, float | int | None]:
-    """Price tokens with the configured map. Actual cost is copied from the provider."""
+    """Price tokens with the configured map.
+
+    Actual cost is copied from the provider and is present only when at least
+    one call reported it. Estimated cost is present only when at least one
+    call matched a price.
+
+    Args:
+        usages: Token-usage records from one run.
+        prices: Model name to input and output prices per one million tokens.
+
+    Returns:
+        Token totals, call counts, estimated cost, priced and unpriced call
+        counts, and actual cost.
+    """
     estimated = 0.0
     priced = 0
     actual = 0.0
@@ -113,7 +169,14 @@ def estimate_cost(
 
 
 def summarize_latencies(values: list[float]) -> dict[str, float | None]:
-    """Average, P50, and P95 for one system's latencies."""
+    """Summarize one system's latencies.
+
+    Args:
+        values: Latencies in seconds.
+
+    Returns:
+        Average, P50, and P95. Each is ``None`` when ``values`` is empty.
+    """
     if not values:
         return {"average": None, "p50": None, "p95": None}
     return {
@@ -124,6 +187,14 @@ def summarize_latencies(values: list[float]) -> dict[str, float | None]:
 
 
 def _reference_blob(references: list[Any]) -> str:
+    """Join citation paths and content into one searchable string.
+
+    Args:
+        references: Citation mappings or objects.
+
+    Returns:
+        Paths and content separated by newlines.
+    """
     parts: list[str] = []
     for reference in references:
         if isinstance(reference, dict):
@@ -140,6 +211,16 @@ def _reference_blob(references: list[Any]) -> str:
 
 
 def _price_for(model: str | None, prices: dict[str, dict[str, float]]) -> dict[str, float] | None:
+    """Find a price row for a model name.
+
+    Args:
+        model: Provider model name. ``None`` has no price.
+        prices: Model name to input and output prices. A row matches when the
+            names are equal or one ends with the other.
+
+    Returns:
+        The price row, or ``None`` when no name matches.
+    """
     if not model:
         return None
     if model in prices:
@@ -151,5 +232,12 @@ def _price_for(model: str | None, prices: dict[str, dict[str, float]]) -> dict[s
 
 
 def question_documents(question: EvalQuestion) -> tuple[Passage, ...]:
-    """Passages that should be ingested for one question."""
+    """Return the passages that should be ingested for one question.
+
+    Args:
+        question: Normalized evaluation question.
+
+    Returns:
+        ``documents`` when present, otherwise ``supporting``.
+    """
     return question.documents or question.supporting

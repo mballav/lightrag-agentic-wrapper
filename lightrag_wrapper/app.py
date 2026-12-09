@@ -38,6 +38,18 @@ logger = get_logger(__name__)
 
 
 class IngestTextRequest(BaseModel):
+    """Body of ``POST /ingest``.
+
+    Attributes:
+        text: One document. Ignored when ``texts`` is set.
+        texts: Documents to index together.
+        source: Source label for ``text``.
+        sources: Source labels aligned with ``texts``.
+        wait: Whether to wait for indexing. ``None`` uses the adapter default.
+
+    Provide ``text`` or ``texts``. An empty body is rejected by the route.
+    """
+
     text: str | None = None
     texts: list[str] | None = None
     source: str | None = None
@@ -46,11 +58,26 @@ class IngestTextRequest(BaseModel):
 
 
 class QueryRequest(BaseModel):
+    """Body of ``POST /query``.
+
+    Attributes:
+        query: User question. Must contain at least one character.
+        conversation_history: Earlier turns, each with ``role`` and ``content``.
+            ``None`` skips query rewriting.
+    """
+
     query: str = Field(min_length=1)
     conversation_history: list[dict[str, str]] | None = None
 
 
 class TrackStatusRequest(BaseModel):
+    """Body of ``POST /ingest/status``.
+
+    Attributes:
+        track_ids: LightRAG track ids returned by ingest endpoints. At least
+            one and at most ``MAX_TRACK_IDS`` values are accepted.
+    """
+
     track_ids: list[str] = Field(
         min_length=1,
         max_length=MAX_TRACK_IDS,
@@ -60,6 +87,19 @@ class TrackStatusRequest(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Create the adapter and query pipeline, then close them on shutdown.
+
+    Builds the plan cache, adapter, LLM clients, rewriter, router, decomposer,
+    and executor, stores them on ``app.state``, and initializes the adapter
+    before the application accepts traffic. The adapter and plan cache are
+    closed after the application stops, even when startup fails later.
+
+    Args:
+        app: FastAPI application whose ``state`` receives the live services.
+
+    Yields:
+        Control to FastAPI for the lifetime of the process.
+    """
     config = await get_config()
     configure_logging(config.log_level)
     plan_cache = await open_plan_cache(config)
@@ -106,26 +146,56 @@ app = FastAPI(
 
 
 def get_adapter() -> LightRAGAdapter:
+    """Return the adapter created during application startup.
+
+    Returns:
+        The live ``LightRAGAdapter`` stored on application state.
+    """
     return app.state.adapter
 
 
 def get_settings() -> LightRAGConfig:
+    """Return the configuration created during application startup.
+
+    Returns:
+        The live ``LightRAGConfig`` stored on application state.
+    """
     return app.state.config
 
 
 def get_query_rewriter() -> QueryRewriter:
+    """Return the rewriter created during application startup.
+
+    Returns:
+        The live ``QueryRewriter`` stored on application state.
+    """
     return app.state.query_rewriter
 
 
 def get_query_router() -> QueryModeRouter:
+    """Return the mode router created during application startup.
+
+    Returns:
+        The live ``QueryModeRouter`` stored on application state.
+    """
     return app.state.query_router
 
 
 def get_query_decomposer() -> QueryDecomposer:
+    """Return the decomposer created during application startup.
+
+    Returns:
+        The live ``QueryDecomposer`` stored on application state.
+    """
     return app.state.query_decomposer
 
 
 def get_query_executor() -> PlanExecutor:
+    """Return the plan executor created during application startup.
+
+    Returns:
+        The live ``PlanExecutor`` stored on application state.
+    """
     return app.state.query_executor
 
 
@@ -134,6 +204,15 @@ async def health(
     adapter: LightRAGAdapter = Depends(get_adapter),
     config: LightRAGConfig = Depends(get_settings),
 ) -> dict[str, Any]:
+    """Report that the process is up and which backend it is using.
+
+    Args:
+        adapter: Live LightRAG adapter.
+        config: Live wrapper configuration.
+
+    Returns:
+        Status, mode, storage class names, and the adapter class name.
+    """
     return {
         "status": "ok",
         "mode": config.lightrag_mode,
@@ -157,6 +236,19 @@ async def ingest(
     body: IngestTextRequest,
     adapter: LightRAGAdapter = Depends(get_adapter),
 ) -> IngestResult:
+    """Index one or more text documents.
+
+    Args:
+        body: Document text and optional source labels.
+        adapter: Live LightRAG adapter.
+
+    Returns:
+        The ingest result from the adapter.
+
+    Raises:
+        HTTPException: 422 when no text is provided or the adapter rejects the
+            input, and 502 (or the adapter status) when the backend call fails.
+    """
     texts = body.texts or ([body.text] if body.text else None)
     if not texts:
         raise HTTPException(status_code=422, detail="Provide `text` or `texts`.")
@@ -179,6 +271,26 @@ async def ingest_file(
     adapter: LightRAGAdapter = Depends(get_adapter),
     config: LightRAGConfig = Depends(get_settings),
 ) -> IngestResult:
+    """Stage uploaded files and index them.
+
+    Accepts repeated ``files`` parts and a legacy ``file`` part. Each upload
+    is written under the wrapper upload directory with a non-colliding name,
+    then passed to the adapter. Uploads are closed after the call.
+
+    Args:
+        files: Files posted as the ``files`` form field.
+        file: Files posted as the ``file`` form field.
+        wait: Whether to wait for indexing. ``None`` uses the adapter default.
+        adapter: Live LightRAG adapter.
+        config: Live configuration, used for the upload directory.
+
+    Returns:
+        The ingest result from the adapter.
+
+    Raises:
+        HTTPException: 422 when no file is posted or a path is rejected, and
+            502 (or the adapter status) when the backend call fails.
+    """
     uploads = list(files or []) + list(file or [])
     if not uploads:
         raise HTTPException(
@@ -214,6 +326,19 @@ async def ingest_status(
     body: TrackStatusRequest,
     adapter: LightRAGAdapter = Depends(get_adapter),
 ) -> TrackStatusBatchResult:
+    """Return ingest status for each requested track id.
+
+    Args:
+        body: Track ids returned by an earlier ingest call.
+        adapter: Live LightRAG adapter.
+
+    Returns:
+        One status row per track. An unknown track is reported as not found.
+
+    Raises:
+        HTTPException: 422 when the ids are rejected, and 502 (or the adapter
+            status) when the backend call fails.
+    """
     try:
         return await adapter.ingest_status(body.track_ids)
     except LightRAGAdapterError as exc:
@@ -223,10 +348,26 @@ async def ingest_status(
 
 
 def _ndjson(payload: dict) -> str:
+    """Encode one streaming event as a single NDJSON line.
+
+    Args:
+        payload: JSON-serializable event.
+
+    Returns:
+        The event as one line ending in a newline.
+    """
     return json.dumps(payload, ensure_ascii=False) + "\n"
 
 
 async def _fallback_line(result: QueryResult) -> AsyncIterator[str]:
+    """Yield one NDJSON line for a query that did not produce a plan.
+
+    Args:
+        result: Context-only retrieval used when decomposition fails.
+
+    Yields:
+        One line with an empty node id, the response, and its references.
+    """
     yield _ndjson(
         {
             "id": None,
@@ -246,6 +387,21 @@ async def _plan_lines(
     low_level_keywords: list[str] | None,
     timing: QueryTiming | None = None,
 ) -> AsyncIterator[str]:
+    """Yield one NDJSON line for each result node the executor finishes.
+
+    Args:
+        executor: Plan executor that streams result-node events.
+        nodes: Decomposition nodes to run.
+        user_query: Rewritten question passed to the executor.
+        conversation_history: Earlier turns forwarded to retrieval.
+        high_level_keywords: Broad keywords from the rewriter.
+        low_level_keywords: Concrete keywords from the rewriter.
+        timing: Per-query timing record. ``None`` skips timing.
+
+    Yields:
+        One NDJSON line per executor event. A backend failure becomes a line
+        with an ``error`` field instead of raising.
+    """
     try:
         async for event in executor.stream(
             nodes,
@@ -269,6 +425,28 @@ async def query(
     decomposer: QueryDecomposer = Depends(get_query_decomposer),
     executor: PlanExecutor = Depends(get_query_executor),
 ) -> StreamingResponse:
+    """Rewrite, decompose, and stream an answer for one user question.
+
+    When conversation history is present, the question is rewritten first.
+    A usable plan is executed as NDJSON result events. A missing plan falls
+    back to one context-only retrieval in the routed mode.
+
+    Args:
+        body: User question and optional conversation history.
+        adapter: Live LightRAG adapter, used for the no-plan fallback.
+        rewriter: Rewriter used when conversation history is present.
+        router: Mode router used for the no-plan fallback.
+        decomposer: Decomposer that builds the retrieval plan.
+        executor: Executor that streams plan results.
+
+    Returns:
+        An NDJSON stream of result events, or one fallback line.
+
+    Raises:
+        HTTPException: When rewriting, decomposition, or the fallback retrieval
+            fails before streaming starts. Failures during plan execution are
+            written into the stream.
+    """
     timing = QueryTiming(query=body.query)
     try:
         rewritten = RewrittenQuery(rewritten_query=body.query, high_level_keywords=[], low_level_keywords=[], is_context_dependent=False, ambiguities=[], confidence=0.0)

@@ -35,13 +35,32 @@ logger = get_logger(__name__)
 
 
 class ServerLightRAGAdapter(LightRAGAdapter):
-    """Talks to a running LightRAG API server over HTTP."""
+    """Talks to a running LightRAG API server over HTTP.
+
+    Attributes:
+        config: Settings inherited from ``LightRAGAdapter``, including the
+            server URL, API key, timeouts, and whether ingest waits.
+
+    ``initialize`` opens one ``httpx.AsyncClient``. ``aclose`` closes it.
+    Ingest posts documents and, when waiting is enabled, polls track status
+    until the track leaves ``pending`` or the ingest timeout elapses.
+    """
 
     def __init__(self, config: LightRAGConfig) -> None:
+        """Store configuration and leave the HTTP client unopened.
+
+        Args:
+            config: Server URL, API key, timeouts, and ingest-wait settings.
+        """
         super().__init__(config)
         self._client: httpx.AsyncClient | None = None
 
     async def initialize(self) -> None:
+        """Open the HTTP client for the configured LightRAG server.
+
+        Sends ``X-API-Key`` when ``lightrag_api_key`` is set. A second call
+        does nothing while the client is still open.
+        """
         if self._client is not None:
             return
 
@@ -61,12 +80,25 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         )
 
     async def aclose(self) -> None:
+        """Close the HTTP client.
+
+        Does nothing when ``initialize`` never completed.
+        """
         if self._client is None:
             return
         await self._client.aclose()
         self._client = None
 
     def _require_client(self) -> httpx.AsyncClient:
+        """Return the open HTTP client.
+
+        Returns:
+            The client created by ``initialize``.
+
+        Raises:
+            LightRAGAdapterError: If ``initialize`` has not been called or
+                ``aclose`` has already run.
+        """
         if self._client is None:
             raise LightRAGAdapterError(
                 "Adapter is not initialized. Call await adapter.initialize() first."
@@ -80,6 +112,25 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         sources: Sequence[str] | None = None,
         wait: bool | None = None,
     ) -> IngestResult:
+        """Post text documents to the LightRAG server.
+
+        One document uses ``/documents/text``. Several use ``/documents/texts``.
+        When waiting is enabled, the returned track is polled until it leaves
+        ``pending`` or the ingest timeout elapses.
+
+        Args:
+            texts: Document bodies.
+            sources: Source labels stored as ``file_source`` or ``file_sources``.
+            wait: Whether to poll until indexing finishes. ``None`` uses
+                ``config.lightrag_ingest_wait``.
+
+        Returns:
+            A pending, success, or failure result with the server track id.
+
+        Raises:
+            LightRAGAdapterError: If the adapter is closed, a document is empty,
+                or the server rejects the request.
+        """
         documents = [text.strip() for text in texts]
         if not documents or any(not text for text in documents):
             raise LightRAGAdapterError("ingest_texts requires non-empty document text")
@@ -117,6 +168,20 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         source: str | None = None,
         wait: bool | None = None,
     ) -> IngestResult:
+        """Upload one file to ``/documents/upload``.
+
+        Args:
+            path: File to upload.
+            source: Filename sent with the upload. ``None`` uses the path name.
+            wait: Whether to poll until indexing finishes. ``None`` uses
+                ``config.lightrag_ingest_wait``.
+
+        Returns:
+            The ingest result, including the server track id.
+
+        Raises:
+            LightRAGAdapterError: If the file is missing or the upload fails.
+        """
         file_path = Path(path)
         if not await aiofiles.ospath.isfile(file_path):
             raise LightRAGAdapterError(f"File not found: {file_path}")
@@ -145,6 +210,24 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         sources: Sequence[str] | None = None,
         wait: bool | None = None,
     ) -> IngestResult:
+        """Upload each file, then optionally wait for every track.
+
+        Files are uploaded with waiting disabled. When ``wait`` is enabled,
+        each track is polled afterward and the results are merged.
+
+        Args:
+            paths: Files to upload.
+            sources: Source labels aligned with ``paths``.
+            wait: Whether to poll until indexing finishes. ``None`` uses
+                ``config.lightrag_ingest_wait``.
+
+        Returns:
+            One combined ingest result.
+
+        Raises:
+            LightRAGAdapterError: If a file is missing or an upload fails.
+            ValueError: If ``paths`` is empty or ``sources`` has the wrong length.
+        """
         files, source_list = await self._normalize_file_batch(paths, sources)
         should_wait = self.config.lightrag_ingest_wait if wait is None else wait
         results: list[IngestResult] = []
@@ -159,6 +242,18 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         return merge_ingest_results(results)
 
     async def _upload_file(self, file_path: Path, filename: str) -> dict[str, Any]:
+        """Read a file and post it as multipart form data.
+
+        Args:
+            file_path: Existing file to read.
+            filename: Name sent in the multipart part.
+
+        Returns:
+            The JSON object returned by ``/documents/upload``.
+
+        Raises:
+            LightRAGAdapterError: If the request fails or the response is not JSON.
+        """
         async with aiofiles.open(file_path, "rb") as handle:
             content = await handle.read()
         return await self._request(
@@ -179,6 +274,28 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         high_level_keywords: list[str] | None = None,
         low_level_keywords: list[str] | None = None,
     ) -> QueryResult:
+        """Post a query to ``/query`` and copy the response into a result.
+
+        Args:
+            query: Search text.
+            mode: Retrieval mode, or ``None`` for the configured default.
+            only_need_context: Forwarded to the server.
+            user_prompt: Extra instruction, omitted from the payload when ``None``.
+            conversation_history: Earlier turns, omitted when empty.
+            include_references: Whether the server should return citations and
+                whether those citations are copied onto the result.
+            high_level_keywords: Broad keywords forwarded as ``hl_keywords``.
+            low_level_keywords: Concrete keywords forwarded as ``ll_keywords``.
+
+        Returns:
+            The response text, mode, references, server response time, and raw
+            JSON payload.
+
+        Raises:
+            LightRAGAdapterError: If the adapter is closed or the server rejects
+                the query.
+            ValueError: If ``mode`` is not a known query mode.
+        """
         resolved_mode = self.resolve_mode(mode)
         payload: dict[str, Any] = {
             "query": query.strip(),
@@ -219,6 +336,22 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         path: str,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        """Send one JSON request and return the JSON object.
+
+        Args:
+            method: HTTP method.
+            path: Path relative to the server base URL.
+            **kwargs: Passed to ``httpx.AsyncClient.request``, such as ``json``
+                or ``files``.
+
+        Returns:
+            The response object. An empty body becomes ``{}``. A JSON value
+            that is not an object is wrapped as ``{"data": payload}``.
+
+        Raises:
+            LightRAGAdapterError: If the client is closed, the connection fails,
+                the status is 400 or higher, or the body is not JSON.
+        """
         client = self._require_client()
         try:
             response = await client.request(method, path, **kwargs)
@@ -248,6 +381,22 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         return payload
 
     async def _wait_for_track(self, result: IngestResult) -> IngestResult:
+        """Poll one track until indexing finishes or the ingest timeout elapses.
+
+        A result with no track id is marked successful immediately. While the
+        track is pending, the method sleeps one second between polls. On
+        timeout the result stays ``pending`` and keeps the last status summary.
+
+        Args:
+            result: Ingest result whose ``track_id`` should be watched. Status,
+                message, and details are updated in place.
+
+        Returns:
+            The same result after it reaches a terminal status or times out.
+
+        Raises:
+            LightRAGAdapterError: If a status request fails.
+        """
         if not result.track_id:
             result.status = "success"
             return result
@@ -287,6 +436,18 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         self,
         track_id: str,
     ) -> list[DocumentIngestStatus]:
+        """Load documents for one track from ``/documents/track_status``.
+
+        Args:
+            track_id: Track id to fetch. It is URL-encoded in the path.
+
+        Returns:
+            Document rows. A 404 from the server becomes an empty list.
+
+        Raises:
+            LightRAGAdapterError: If the request fails with a status other than
+                404.
+        """
         try:
             data = await self._request(
                 "GET",
@@ -307,6 +468,20 @@ class ServerLightRAGAdapter(LightRAGAdapter):
         page: int,
         page_size: int,
     ) -> tuple[list[DocumentIngestStatus], int, dict[str, int], bool]:
+        """Load one page of processed documents from ``/documents/paginated``.
+
+        Args:
+            page: One-based page number.
+            page_size: Maximum documents to request.
+
+        Returns:
+            Processed documents, the pagination total, status counts, and
+            whether another page exists. ``has_next`` is derived from the page
+            size when the server omits it.
+
+        Raises:
+            LightRAGAdapterError: If the page request fails.
+        """
         data = await self._request(
             "POST",
             "/documents/paginated",
@@ -332,6 +507,15 @@ class ServerLightRAGAdapter(LightRAGAdapter):
 
 
 def _response_detail(response: httpx.Response) -> str:
+    """Extract a short error string from an HTTP error response.
+
+    Args:
+        response: Response whose status is already known to be an error.
+
+    Returns:
+        The JSON ``detail`` field when present, otherwise the JSON body or the
+        first 500 characters of the text body.
+    """
     try:
         payload = response.json()
     except ValueError:

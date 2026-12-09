@@ -21,7 +21,15 @@ _DRAGONBALL_DOCS = (
 
 @dataclass(frozen=True)
 class Passage:
-    """One source passage. Supporting passages are the labeled evidence."""
+    """Holds one source passage.
+
+    Attributes:
+        title: Passage or document title. Empty when the dataset row has none.
+        text: Passage body.
+
+    Supporting passages are the labeled evidence for a question. Instances are
+    frozen.
+    """
 
     title: str
     text: str
@@ -29,7 +37,20 @@ class Passage:
 
 @dataclass(frozen=True)
 class EvalQuestion:
-    """One normalized evaluation question."""
+    """Holds one evaluation question in the shape every dataset loader returns.
+
+    Attributes:
+        id: Stable question id from the dataset, or a generated index.
+        question: Question text.
+        reference_answer: Gold answer text.
+        category: Dataset category, domain, or reasoning type. ``None`` when
+            the row has none.
+        supporting: Passages labeled as evidence for the question.
+        documents: Passages that should be ingested. May equal ``supporting``
+            when the dataset does not separate them.
+
+    Instances are frozen. Loaders drop rows whose question text is empty.
+    """
 
     id: str
     question: str
@@ -40,7 +61,20 @@ class EvalQuestion:
 
 
 def load_dataset(name: str, path: str | Path) -> list[EvalQuestion]:
-    """Read one official dataset file and return normalized questions."""
+    """Read one official dataset file and return normalized questions.
+
+    Args:
+        name: Dataset name: ``dragonball``, ``fanoutqa``, ``hotpotqa``,
+            ``morehopqa``, or ``musique``.
+        path: JSON or JSONL file. FanOutQA may also read ``fanoutqa_pages.json``
+            beside this file.
+
+    Returns:
+        Questions with non-empty question text.
+
+    Raises:
+        ValueError: If ``name`` is not a known dataset.
+    """
     key = name.strip().lower()
     if key not in DATASETS:
         raise ValueError(f"Unknown dataset {name!r}. Choose one of {sorted(DATASETS)}.")
@@ -57,7 +91,14 @@ def load_dataset(name: str, path: str | Path) -> list[EvalQuestion]:
 
 
 def parse_question_ids(question_id: str | None) -> list[str]:
-    """Split a comma-separated id list. Blank entries and repeats are dropped."""
+    """Split a comma-separated id list.
+
+    Args:
+        question_id: Comma-separated ids. ``None`` and blank text select nothing.
+
+    Returns:
+        Ids in input order. Blank entries and repeats are dropped.
+    """
     if not question_id or not question_id.strip():
         return []
     seen: list[str] = []
@@ -79,7 +120,21 @@ def select_questions(
     """Filter by category, then take a deterministic sample.
 
     A comma-separated question id list selects those questions, in that order,
-    and ignores category, limit, and seed. Ids that are not in the dataset are skipped.
+    and ignores category, limit, and seed. Ids that are not in the dataset are
+    skipped.
+
+    Args:
+        questions: Loaded questions.
+        category: Category or domain to keep. ``None`` keeps every category.
+            Matching ignores case.
+        limit: Maximum questions after filtering. ``None`` keeps all matches.
+            A limit below 1 returns an empty list.
+        seed: Seed for the sample. The same seed and input return the same ids.
+        question_id: Comma-separated ids. When set, this is the only filter.
+
+    Returns:
+        The selected questions, sorted by id except when explicit ids keep
+        the requested order.
     """
     wanted = parse_question_ids(question_id)
     if wanted:
@@ -101,7 +156,17 @@ def select_questions(
 
 
 def download_dragonball(destination: str | Path) -> Path:
-    """Download the official DRAGONBall queries and documents into one JSON file."""
+    """Download the official DRAGONBall queries and documents into one JSON file.
+
+    Args:
+        destination: File to write. Parent directories are created.
+
+    Returns:
+        ``destination`` as a path.
+
+    Raises:
+        RuntimeError: If either official file cannot be downloaded or parsed.
+    """
     target = Path(destination)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -117,6 +182,17 @@ def download_dragonball(destination: str | Path) -> Path:
 
 
 def _fetch_jsonl(url: str) -> list[Any]:
+    """Download one JSONL file and parse each non-blank line.
+
+    Args:
+        url: HTTP URL of a JSONL document.
+
+    Returns:
+        One parsed JSON value per non-blank line.
+
+    Raises:
+        Exception: If the download or a line's JSON parse fails.
+    """
     with urlopen(url, timeout=120) as response:
         text = response.read().decode("utf-8")
     rows: list[Any] = []
@@ -128,7 +204,16 @@ def _fetch_jsonl(url: str) -> list[Any]:
 
 
 def _combine_dragonball(queries: list[Any], documents: list[Any]) -> list[dict[str, Any]]:
-    """Join query rows to the documents named by their evidence ids."""
+    """Join query rows to the documents named by their evidence ids.
+
+    Args:
+        queries: DRAGONBall query JSONL rows.
+        documents: DRAGONBall document JSONL rows, matched on language, domain,
+            and document id.
+
+    Returns:
+        Combined question rows with documents and evidence attached.
+    """
     by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     for document in documents:
         if not isinstance(document, dict):
@@ -174,6 +259,15 @@ def _combine_dragonball(queries: list[Any], documents: list[Any]) -> list[dict[s
 
 
 def _read_payload(path: Path) -> Any:
+    """Read a JSON document or a JSONL file.
+
+    Args:
+        path: Dataset file.
+
+    Returns:
+        The parsed JSON value, or a list of parsed lines when the file is not
+        one JSON value.
+    """
     text = path.read_text(encoding="utf-8")
     try:
         return json.loads(text)
@@ -182,6 +276,14 @@ def _read_payload(path: Path) -> Any:
 
 
 def _load_dragonball(payload: Any) -> list[EvalQuestion]:
+    """Normalize DRAGONBall rows, expanding ``qa_pairs`` into separate questions.
+
+    Args:
+        payload: Combined DRAGONBall JSON.
+
+    Returns:
+        Questions with non-empty question text.
+    """
     questions: list[EvalQuestion] = []
     for index, row in enumerate(_rows(payload), start=1):
         if "qa_pairs" in row and isinstance(row["qa_pairs"], list):
@@ -202,6 +304,15 @@ def _load_dragonball(payload: Any) -> list[EvalQuestion]:
 
 
 def _load_hotpotqa(payload: Any) -> list[EvalQuestion]:
+    """Normalize HotpotQA rows, keeping supporting-fact titles as evidence.
+
+    Args:
+        payload: HotpotQA JSON or JSONL payload.
+
+    Returns:
+        Questions with non-empty question text. Supporting passages fall back
+        to the full context when no supporting title matches.
+    """
     questions: list[EvalQuestion] = []
     for index, row in enumerate(_rows(payload), start=1):
         context = _hotpot_passages(row.get("context"))
@@ -221,6 +332,15 @@ def _load_hotpotqa(payload: Any) -> list[EvalQuestion]:
 
 
 def _load_musique(payload: Any) -> list[EvalQuestion]:
+    """Normalize MuSiQue rows and skip questions marked unanswerable.
+
+    Args:
+        payload: MuSiQue JSON or JSONL payload.
+
+    Returns:
+        Answerable questions with non-empty question text. The category is the
+        prefix of the question id before the first underscore.
+    """
     questions: list[EvalQuestion] = []
     for index, row in enumerate(_rows(payload), start=1):
         if row.get("answerable") is False:
@@ -245,7 +365,17 @@ def _load_musique(payload: Any) -> list[EvalQuestion]:
 
 
 def _load_morehopqa(payload: Any) -> list[EvalQuestion]:
-    """Human-verified MoreHopQA rows. Context uses HotpotQA's title-and-sentences shape."""
+    """Normalize human-verified MoreHopQA rows.
+
+    Context uses HotpotQA's title-and-sentences shape. Supporting titles come
+    from the question decomposition.
+
+    Args:
+        payload: MoreHopQA JSON or JSONL payload.
+
+    Returns:
+        Questions with non-empty question text.
+    """
     questions: list[EvalQuestion] = []
     for index, row in enumerate(_rows(payload), start=1):
         documents = _hotpot_passages(row.get("context"))
@@ -270,7 +400,18 @@ def _load_morehopqa(payload: Any) -> list[EvalQuestion]:
 
 
 def _load_fanoutqa(payload: Any, path: Path) -> list[EvalQuestion]:
-    """Dev questions. Evidence text comes from the row or from fanoutqa_pages.json beside the file."""
+    """Normalize FanOutQA dev questions.
+
+    Evidence text comes from the row or from ``fanoutqa_pages.json`` beside
+    the dataset file.
+
+    Args:
+        payload: FanOutQA JSON or JSONL payload.
+        path: Dataset file used to locate the pages file.
+
+    Returns:
+        Questions with non-empty question text.
+    """
     pages = _fanout_pages(path.parent / "fanoutqa_pages.json")
     questions: list[EvalQuestion] = []
     for index, row in enumerate(_rows(payload), start=1):
@@ -290,6 +431,15 @@ def _load_fanoutqa(payload: Any, path: Path) -> list[EvalQuestion]:
 
 
 def _fanout_pages(path: Path) -> dict[str, str]:
+    """Load FanOutQA page text keyed by page id or title.
+
+    Args:
+        path: ``fanoutqa_pages.json``. A missing file or a non-object payload
+            yields no pages.
+
+    Returns:
+        Page key to stripped page text.
+    """
     if not path.is_file():
         return {}
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -309,6 +459,15 @@ def _fanout_pages(path: Path) -> dict[str, str]:
 
 
 def _fanout_passages(decomposition: Any, pages: dict[str, str]) -> tuple[Passage, ...]:
+    """Collect unique evidence passages from a FanOutQA decomposition tree.
+
+    Args:
+        decomposition: Nested decomposition nodes.
+        pages: Page id or title to page text used when a node has no text.
+
+    Returns:
+        Passages that have both a title and text, in first-seen order.
+    """
     found: list[dict[str, Any]] = []
     _fanout_evidence(decomposition, found)
     passages: list[Passage] = []
@@ -326,6 +485,14 @@ def _fanout_passages(decomposition: Any, pages: dict[str, str]) -> tuple[Passage
 
 
 def _fanout_page_key(evidence: dict[str, Any]) -> str:
+    """Choose the page-file key for one FanOutQA evidence object.
+
+    Args:
+        evidence: Evidence mapping that may contain ``pageid`` or ``title``.
+
+    Returns:
+        The page id when it is an integer or a digit string, otherwise the title.
+    """
     page_id = evidence.get("pageid")
     if isinstance(page_id, int) or (isinstance(page_id, str) and page_id.isdigit()):
         return str(page_id)
@@ -333,6 +500,12 @@ def _fanout_page_key(evidence: dict[str, Any]) -> str:
 
 
 def _fanout_evidence(nodes: Any, found: list[dict[str, Any]]) -> None:
+    """Append evidence objects from a FanOutQA decomposition tree.
+
+    Args:
+        nodes: Decomposition nodes. Non-mappings are skipped.
+        found: List that receives evidence mappings in visit order.
+    """
     for node in nodes or []:
         if not isinstance(node, dict):
             continue
@@ -343,6 +516,14 @@ def _fanout_evidence(nodes: Any, found: list[dict[str, Any]]) -> None:
 
 
 def _fanout_answer(value: Any) -> str:
+    """Flatten a FanOutQA answer into one string.
+
+    Args:
+        value: A string, a list, or a mapping of nested answers.
+
+    Returns:
+        A semicolon-joined rendering of the answer.
+    """
     if isinstance(value, dict):
         return "; ".join(f"{_text(key)}: {_fanout_answer(item)}" for key, item in value.items())
     if isinstance(value, list):
@@ -357,6 +538,20 @@ def _question(
     category: str | None,
     documents: tuple[Passage, ...],
 ) -> EvalQuestion:
+    """Build one normalized question from a loosely shaped dataset row.
+
+    Args:
+        fallback_id: Id used when the row has neither ``id`` nor ``_id``.
+        row: Dataset row.
+        category: Category already chosen by the loader. ``None`` reads one
+            from the row.
+        documents: Passages already parsed by the loader. Empty means the row's
+            own document fields are used.
+
+    Returns:
+        A question whose supporting passages fall back to its documents, and
+        whose documents fall back to its supporting passages.
+    """
     own_documents = documents or _passages(
         row.get("documents") or row.get("document") or row.get("doc") or row.get("context")
     )
@@ -378,6 +573,15 @@ def _question(
 
 
 def _rows(payload: Any) -> list[dict[str, Any]]:
+    """Return the question rows inside a dataset payload.
+
+    Args:
+        payload: A list of rows, or an object with ``data``, ``questions``,
+            ``examples``, or ``qa_pairs``. A bare object is one row.
+
+    Returns:
+        Mapping rows. Other values become an empty list.
+    """
     if isinstance(payload, list):
         return [row for row in payload if isinstance(row, dict)]
     if isinstance(payload, dict):
@@ -390,6 +594,14 @@ def _rows(payload: Any) -> list[dict[str, Any]]:
 
 
 def _passages(value: Any) -> tuple[Passage, ...]:
+    """Normalize a passage field into frozen passages.
+
+    Args:
+        value: A string, one passage mapping, a list of those, or ``None``.
+
+    Returns:
+        Passages with non-empty text. Nested lists are flattened.
+    """
     if value is None:
         return ()
     if isinstance(value, str) and value.strip():
@@ -408,6 +620,15 @@ def _passages(value: Any) -> tuple[Passage, ...]:
 
 
 def _hotpot_passages(value: Any) -> tuple[Passage, ...]:
+    """Normalize HotpotQA context pairs of title and sentences.
+
+    Args:
+        value: Context list. Items that are not ``[title, sentences]`` are
+            parsed as generic passages.
+
+    Returns:
+        One passage per context item.
+    """
     passages: list[Passage] = []
     for item in value or []:
         if isinstance(item, list) and len(item) >= 2:
@@ -420,6 +641,14 @@ def _hotpot_passages(value: Any) -> tuple[Passage, ...]:
 
 
 def _musique_passages(value: Any) -> tuple[Passage, ...]:
+    """Normalize MuSiQue paragraph rows.
+
+    Args:
+        value: Paragraph mappings with ``paragraph_text`` or ``text``.
+
+    Returns:
+        Passages that have text.
+    """
     passages: list[Passage] = []
     for item in value or []:
         if not isinstance(item, dict):
@@ -431,6 +660,15 @@ def _musique_passages(value: Any) -> tuple[Passage, ...]:
 
 
 def _answer(row: dict[str, Any]) -> str:
+    """Read the gold answer from the first populated answer field.
+
+    Args:
+        row: Dataset row. ``answer``, ``ground_truth``, ``answers``, and
+            ``reference`` are tried in that order. A list uses its first item.
+
+    Returns:
+        The stripped answer, or an empty string when none is present.
+    """
     value = row.get("answer", row.get("ground_truth", row.get("answers", row.get("reference"))))
     if isinstance(value, list):
         return _text(value[0] if value else "")
@@ -438,10 +676,26 @@ def _answer(row: dict[str, Any]) -> str:
 
 
 def _category(row: dict[str, Any]) -> str | None:
+    """Read a category from domain, category, or type.
+
+    Args:
+        row: Dataset row.
+
+    Returns:
+        The first non-empty field, or ``None``.
+    """
     return _text(row.get("domain") or row.get("category") or row.get("type")) or None
 
 
 def _text(value: Any) -> str:
+    """Convert a dataset value to stripped text.
+
+    Args:
+        value: Field value. ``None`` becomes an empty string.
+
+    Returns:
+        ``str(value).strip()``.
+    """
     if value is None:
         return ""
     return str(value).strip()

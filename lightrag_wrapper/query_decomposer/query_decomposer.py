@@ -41,14 +41,29 @@ _NODE_TYPES = frozenset(
 
 @dataclass(frozen=True)
 class Decomposition:
-    """Parsed DAG plus the catalog text that was shown to the model."""
+    """Holds a parsed retrieval DAG and the catalog text shown to the model.
+
+    Attributes:
+        nodes: Plan nodes in execution order after depth-first renumbering.
+        knowledge_base_metadata: JSON catalog text included in the prompt.
+            A cache hit leaves this empty because the catalog was not loaded.
+
+    Instances are frozen.
+    """
 
     nodes: list[QueryPlanNode]
     knowledge_base_metadata: str
 
 
 class QueryDecomposer:
-    """Break a user query into a dependency-aware retrieval plan."""
+    """Breaks a user query into a dependency-aware retrieval plan.
+
+    The decomposer has no public attributes. The LLM client, adapter, cache,
+    and DAG-image settings are fixed at construction. A blank query, an LLM
+    error, or an invalid plan returns ``None`` instead of raising. Cached
+    plans skip the model and the catalog. DAG images are written on a single
+    background thread and are not waited on.
+    """
 
     def __init__(
         self,
@@ -59,6 +74,16 @@ class QueryDecomposer:
         dag_visual_dir: str | Path = "./data/query_dags",
         plan_cache: PlanCache | None = None,
     ) -> None:
+        """Store the clients and options used to build a plan.
+
+        Args:
+            llm: LLM client. Decomposition calls its high-end model.
+            adapter: Adapter whose document catalog is shown to the model.
+            save_dag_visual: Whether a PNG of each new plan is written.
+            dag_visual_dir: Directory for those PNG files.
+            plan_cache: Cache consulted before the model call. ``None``
+                disables caching.
+        """
         self._llm = llm
         self._adapter = adapter
         self._plan_cache = plan_cache
@@ -75,7 +100,23 @@ class QueryDecomposer:
         *,
         timing: QueryTiming | None = None,
     ) -> Decomposition | None:
-        """Return a DAG for ``query``, or None when the model output is unusable."""
+        """Return a DAG for ``query``, or ``None`` when no usable plan exists.
+
+        A cached plan is returned without calling the model. Otherwise the
+        document catalog is loaded, the high-end model is asked for a plan,
+        and a valid plan is cached. When saving is enabled, the PNG is
+        scheduled and this method returns without waiting for it.
+
+        Args:
+            query: Rewritten user question.
+            conversation_history: Earlier turns included in the user prompt.
+            timing: Per-query timing record. ``None`` skips timing. The call
+                duration is recorded even when the model fails.
+
+        Returns:
+            The plan and catalog text, or ``None`` for a blank query, an LLM
+            error, or an invalid plan. A cache hit has empty catalog text.
+        """
         cleaned = query.strip()
         if not cleaned:
             return None
@@ -130,17 +171,38 @@ class QueryDecomposer:
         return Decomposition(nodes=nodes, knowledge_base_metadata=metadata)
 
     async def _cached_plan(self, rewritten_query: str) -> list[QueryPlanNode] | None:
+        """Return a cached plan when a cache is configured.
+
+        Args:
+            rewritten_query: Cache key.
+
+        Returns:
+            The stored nodes, or ``None`` when caching is off or the key misses.
+        """
         if self._plan_cache is None:
             return None
         return await self._plan_cache.get(rewritten_query)
 
     async def _store_plan(self, rewritten_query: str, nodes: list[QueryPlanNode]) -> None:
+        """Store a plan when a cache is configured.
+
+        Args:
+            rewritten_query: Cache key.
+            nodes: Plan nodes to store. A duplicate key leaves the first row.
+        """
         if self._plan_cache is None:
             return
         await self._plan_cache.put(rewritten_query, nodes)
 
     def _schedule_dag_visual(self, nodes: list[QueryPlanNode]) -> None:
-        """Draw the plan on one background thread and return without waiting."""
+        """Draw the plan on one background thread and return without waiting.
+
+        The executor is created on first use and kept for later plans. The
+        future is retained until it finishes so a save is not abandoned.
+
+        Args:
+            nodes: Plan nodes to draw.
+        """
         if self._dag_executor is None:
             self._dag_executor = ThreadPoolExecutor(
                 max_workers=1,
@@ -155,6 +217,11 @@ class QueryDecomposer:
         future.add_done_callback(self._finish_dag_save)
 
     def _finish_dag_save(self, done: Future[Path]) -> None:
+        """Log the saved path or the save error and drop the finished future.
+
+        Args:
+            done: Future returned by the background save.
+        """
         with self._dag_saves_lock:
             self._dag_saves.discard(done)
         error = done.exception()
@@ -164,6 +231,12 @@ class QueryDecomposer:
         logger.info("Saved query DAG visual", path=str(done.result()))
 
     async def _knowledge_base_metadata(self) -> str:
+        """Load the document catalog as pretty-printed JSON.
+
+        Returns:
+            The catalog JSON. A catalog lookup failure becomes the unavailable
+            catalog payload instead of being raised.
+        """
         try:
             catalog = await self._adapter.list_document_catalog()
         except LightRAGAdapterError as exc:
@@ -181,6 +254,15 @@ def render_decomposer_prompt(
 
     The first string is the stable system message, ending with the catalog.
     The second string is the user message: previous messages, then the query.
+
+    Args:
+        user_query: Question placed in the user message.
+        previous_messages: Conversation turns encoded as JSON. ``None`` becomes
+            an empty list.
+        knowledge_base_metadata: Catalog text placed in the system message.
+
+    Returns:
+        The system message and the user message.
     """
     history = json.dumps(previous_messages or [], indent=2, ensure_ascii=False)
     system = decomposer_system_prompt.replace(
@@ -195,7 +277,14 @@ def render_decomposer_prompt(
 
 
 def initial_retrieve_nodes(nodes: list[QueryPlanNode]) -> list[QueryPlanNode]:
-    """Retrieve nodes that do not need another node's output."""
+    """Return retrieve nodes that do not need another node's output.
+
+    Args:
+        nodes: Plan nodes.
+
+    Returns:
+        Retrieve nodes whose ``depends_on`` list is empty, in input order.
+    """
     return [
         node
         for node in nodes
@@ -204,7 +293,19 @@ def initial_retrieve_nodes(nodes: list[QueryPlanNode]) -> list[QueryPlanNode]:
 
 
 def parse_decomposition(raw: str) -> list[QueryPlanNode] | None:
-    """Parse a JSON array of DAG nodes. Returns None when the plan is invalid."""
+    """Parse a JSON array of DAG nodes.
+
+    Each item must be an object with a known node type and a non-empty
+    subquery. Dependencies must exist, be unique, and contain no cycle. The
+    plan must have a result node, and every non-retrieve node must depend on
+    another node. Valid nodes are then renumbered depth-first.
+
+    Args:
+        raw: Model text containing a JSON array, with or without a fence.
+
+    Returns:
+        Renumbered nodes, or ``None`` when the plan is missing or invalid.
+    """
     payload = _extract_json_array(raw)
     if payload is None:
         return None
@@ -236,6 +337,13 @@ def _renumber_depth_first(nodes: list[QueryPlanNode]) -> list[QueryPlanNode]:
     Roots and siblings keep their original id order. A node is numbered only
     after everything it depends on, so one branch is followed as far as those
     dependencies allow before the next branch starts.
+
+    Args:
+        nodes: Valid plan nodes whose dependency ids refer to this list.
+
+    Returns:
+        Copies of the nodes with new ids and rewritten dependencies, sorted
+        by the new id.
     """
     children: dict[int, list[QueryPlanNode]] = {node.id: [] for node in nodes}
     for node in nodes:
@@ -249,6 +357,12 @@ def _renumber_depth_first(nodes: list[QueryPlanNode]) -> list[QueryPlanNode]:
     next_id = 1
 
     def visit(node: QueryPlanNode) -> None:
+        """Number a node after its dependencies, then visit its children.
+
+        Args:
+            node: Plan node. A node is skipped until every dependency has a
+                new id, and a node that already has a new id is skipped.
+        """
         nonlocal next_id
         if node.id in assigned:
             return
@@ -276,7 +390,15 @@ def _renumber_depth_first(nodes: list[QueryPlanNode]) -> list[QueryPlanNode]:
 
 
 def _plan_structure_is_valid(nodes: list[QueryPlanNode]) -> bool:
-    """Require a result, result leaves, and dependencies on every non-retrieve node."""
+    """Require a result, result leaves, and dependencies on every non-retrieve node.
+
+    Args:
+        nodes: Parsed plan nodes.
+
+    Returns:
+        ``False`` when no node is a result, a non-result node is a leaf, or a
+        non-retrieve node has no dependencies.
+    """
     if not any(node.is_result_node for node in nodes):
         return False
     depended_on = {dependency for node in nodes for dependency in node.depends_on}
@@ -289,6 +411,15 @@ def _plan_structure_is_valid(nodes: list[QueryPlanNode]) -> bool:
 
 
 def _dependencies_are_valid(nodes: list[QueryPlanNode]) -> bool:
+    """Report whether node ids are unique, known, and free of cycles.
+
+    Args:
+        nodes: Parsed plan nodes.
+
+    Returns:
+        ``False`` when an id repeats, a dependency names a missing node, or
+        the dependency graph contains a cycle.
+    """
     ids = [node.id for node in nodes]
     if len(ids) != len(set(ids)):
         return False
@@ -302,6 +433,14 @@ def _dependencies_are_valid(nodes: list[QueryPlanNode]) -> bool:
     visited: set[int] = set()
 
     def walk(node_id: int) -> bool:
+        """Report whether the dependency chain from this node contains a cycle.
+
+        Args:
+            node_id: Node to visit.
+
+        Returns:
+            ``True`` when this node is already on the current path.
+        """
         if node_id in visiting:
             return True
         if node_id in visited:
@@ -318,6 +457,15 @@ def _dependencies_are_valid(nodes: list[QueryPlanNode]) -> bool:
 
 
 def _extract_json_array(text: str) -> list | None:
+    """Parse one JSON array from model text.
+
+    Args:
+        text: Raw model output. A surrounding markdown fence is stripped, and
+            the first ``[...]`` span is tried when the whole text is not JSON.
+
+    Returns:
+        The array, or ``None`` when no JSON array can be parsed.
+    """
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)

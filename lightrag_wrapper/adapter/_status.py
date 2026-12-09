@@ -26,7 +26,18 @@ TRACK_STATUS_CONCURRENCY = 8
 
 
 def normalize_track_ids(track_ids: Sequence[str]) -> list[str]:
-    """Strip, drop empties, and de-duplicate while preserving order."""
+    """Strip, drop empties, and de-duplicate track ids while preserving order.
+
+    Args:
+        track_ids: Raw ids from a request.
+
+    Returns:
+        The cleaned ids.
+
+    Raises:
+        ValueError: If no non-empty id remains or more than ``MAX_TRACK_IDS``
+            ids remain.
+    """
     seen: set[str] = set()
     normalized: list[str] = []
     for raw in track_ids:
@@ -43,6 +54,15 @@ def normalize_track_ids(track_ids: Sequence[str]) -> list[str]:
 
 
 def normalize_doc_status(value: Any) -> str:
+    """Reduce a backend status value to a lowercase token.
+
+    Args:
+        value: Status string, enum, or ``None``. Enum values are preferred
+            over their class names. A dotted name keeps only the last segment.
+
+    Returns:
+        The normalized token, or ``unknown`` when the value is missing.
+    """
     if value is None:
         return "unknown"
     text = value.value if hasattr(value, "value") else str(value)
@@ -53,11 +73,28 @@ def normalize_doc_status(value: Any) -> str:
 
 
 def document_is_in_progress(status: str) -> bool:
+    """Report whether a document status is still indexing.
+
+    Args:
+        status: Normalized status token.
+
+    Returns:
+        ``True`` for a blank status or one of the known in-progress names.
+    """
     return (not status) or status in IN_PROGRESS_STATUSES
 
 
 def coerce_document_payloads(raw: Any) -> list[dict[str, Any]]:
-    """Accept LightRAG's list or legacy dict-of-docs track_status payload."""
+    """Accept LightRAG's list or legacy dict-of-docs track-status payload.
+
+    Args:
+        raw: A list of document mappings, a mapping of id to document, or
+            another value.
+
+    Returns:
+        Document mappings. A mapping whose values are not mappings becomes
+        ``{"id", "status"}`` rows. ``None`` and other types become an empty list.
+    """
     if raw is None:
         return []
     if isinstance(raw, list):
@@ -80,6 +117,15 @@ def document_status_from_payload(
     *,
     fallback_id: str | None = None,
 ) -> DocumentIngestStatus:
+    """Build a document status from one backend payload.
+
+    Args:
+        raw: Mapping, dataclass, or object with document fields.
+        fallback_id: Id used when the payload has neither ``id`` nor ``doc_id``.
+
+    Returns:
+        A normalized document status. A missing id becomes ``unknown``.
+    """
     data = _as_mapping(raw)
     doc_id = str(
         data.get("id")
@@ -107,6 +153,15 @@ def document_status_from_sdk(
     doc_id: str,
     raw: Any,
 ) -> DocumentIngestStatus:
+    """Build a document status from an SDK row keyed by document id.
+
+    Args:
+        doc_id: Id from the SDK mapping key.
+        raw: Status object or mapping stored under that key.
+
+    Returns:
+        A normalized document status using ``doc_id`` when the payload has none.
+    """
     return document_status_from_payload(raw, fallback_id=doc_id)
 
 
@@ -114,6 +169,20 @@ def build_track_status(
     track_id: str,
     documents: Sequence[DocumentIngestStatus],
 ) -> TrackIngestStatus:
+    """Aggregate per-document rows into one track status.
+
+    An empty document list is ``not_found``. Any in-progress document makes
+    the track ``pending``. A failed document makes the track ``failure``,
+    including a partial failure. Every document in a terminal success status
+    makes the track ``success``. Any other mix stays ``pending``.
+
+    Args:
+        track_id: Track these documents belong to.
+        documents: Normalized document rows.
+
+    Returns:
+        The aggregated track status and a count of documents by status.
+    """
     docs = list(documents)
     summary: dict[str, int] = {}
     for doc in docs:
@@ -165,6 +234,14 @@ def build_track_status(
 
 
 def _as_mapping(raw: Any) -> dict[str, Any]:
+    """Copy document fields from a mapping, dataclass, or attribute object.
+
+    Args:
+        raw: Backend document payload.
+
+    Returns:
+        A plain dictionary of the known document fields that are present.
+    """
     if isinstance(raw, Mapping):
         return dict(raw)
     if is_dataclass(raw) and not isinstance(raw, type):
@@ -191,6 +268,15 @@ def _as_mapping(raw: Any) -> dict[str, Any]:
 
 
 def _public_metadata(value: Any) -> dict[str, Any] | None:
+    """Drop internal metadata keys from a document metadata mapping.
+
+    Args:
+        value: Metadata value from a document payload.
+
+    Returns:
+        The remaining mapping, or ``None`` when it is missing or empty after
+        internal keys are removed.
+    """
     if not isinstance(value, Mapping):
         return None
     cleaned = {
@@ -202,6 +288,14 @@ def _public_metadata(value: Any) -> dict[str, Any] | None:
 
 
 def _optional_str(value: Any) -> str | None:
+    """Convert a payload value to a stripped string.
+
+    Args:
+        value: Field value.
+
+    Returns:
+        The stripped string, or ``None`` when the value is missing or blank.
+    """
     if value is None:
         return None
     text = str(value).strip()
@@ -209,6 +303,15 @@ def _optional_str(value: Any) -> str | None:
 
 
 def _optional_int(value: Any) -> int | None:
+    """Convert a payload value to an integer.
+
+    Args:
+        value: Field value.
+
+    Returns:
+        The integer, or ``None`` when the value is missing, blank, or not an
+        integer.
+    """
     if value is None or value == "":
         return None
     try:
@@ -218,6 +321,15 @@ def _optional_int(value: Any) -> int | None:
 
 
 def _as_timestamp(value: Any) -> str | None:
+    """Convert a timestamp value to text.
+
+    Args:
+        value: Datetime-like object or string.
+
+    Returns:
+        ``isoformat`` when the value provides it, otherwise the stripped
+        string. ``None`` when the value is missing or blank.
+    """
     if value is None:
         return None
     iso = getattr(value, "isoformat", None)

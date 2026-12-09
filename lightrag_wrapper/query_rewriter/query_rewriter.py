@@ -23,7 +23,22 @@ _MAX_KEYWORD_CHARS = 512
 
 @dataclass(frozen=True)
 class RewrittenQuery:
-    """JSON payload produced by the query rewriter."""
+    """Holds the retrieval query and keywords produced by the rewriter.
+
+    Attributes:
+        rewritten_query: Self-contained retrieval query. Falls back to the
+            original question when the model omits it.
+        high_level_keywords: Broad concepts passed to LightRAG. At most 64
+            unique items, each truncated to 512 characters.
+        low_level_keywords: Concrete entities and terms, with the same limits.
+        is_context_dependent: Whether conversation history was required to
+            interpret the question.
+        ambiguities: Unresolved references the model refused to guess.
+        confidence: Model confidence from 0 to 1. Non-numeric values become 0.
+
+    Instances are frozen. A failed rewrite still returns an instance whose
+    query is the original text and whose lists are empty.
+    """
 
     rewritten_query: str
     high_level_keywords: list[str] = field(default_factory=list)
@@ -34,9 +49,19 @@ class RewrittenQuery:
 
 
 class QueryRewriter:
-    """Rewrite a user query and extract retrieval keywords via an LLM call."""
+    """Rewrites a user turn into a retrieval query and keyword lists.
+
+    The rewriter has no public attributes. The LLM client is fixed at
+    construction. A blank query, an LLM error, or an unusable payload returns
+    the original text with empty keyword lists instead of raising.
+    """
 
     def __init__(self, llm: LLMService) -> None:
+        """Store the LLM client used for rewriting.
+
+        Args:
+            llm: LLM client. Rewriting calls its cheap model.
+        """
         self._llm = llm
 
     async def rewrite(
@@ -46,7 +71,21 @@ class QueryRewriter:
         *,
         timing: QueryTiming | None = None,
     ) -> RewrittenQuery:
-        """Return a retrieval query and keyword lists for ``query``."""
+        """Return a retrieval query and keyword lists for ``query``.
+
+        Conversation history is included only so the model can resolve
+        references. The call duration is recorded on ``timing`` even when the
+        model fails.
+
+        Args:
+            query: Current user question.
+            conversation_history: Earlier turns, each with ``role`` and
+                ``content``. ``None`` sends an empty history.
+            timing: Per-query timing record. ``None`` skips timing.
+
+        Returns:
+            The parsed rewrite, or a fallback that keeps the stripped query.
+        """
         cleaned = query.strip()
         if not cleaned:
             return _fallback(query)
@@ -92,7 +131,16 @@ def _render_input(
     query: str,
     conversation_history: list[dict[str, str]] | None,
 ) -> str:
-    """Inject the current query and conversation history into the user prompt."""
+    """Inject the current query and conversation history into the user prompt.
+
+    Args:
+        query: Current user question, already stripped.
+        conversation_history: Earlier turns. ``None`` or an empty list becomes
+            the text ``(none)``.
+
+    Returns:
+        The user message sent to the rewriter model.
+    """
     if conversation_history:
         lines: list[str] = []
         for message in conversation_history:
@@ -106,10 +154,27 @@ def _render_input(
 
 
 def _fallback(query: str) -> RewrittenQuery:
+    """Build a rewrite that keeps the original query and no keywords.
+
+    Args:
+        query: Question text. It is stripped.
+
+    Returns:
+        A rewrite with empty keyword and ambiguity lists and zero confidence.
+    """
     return RewrittenQuery(rewritten_query=query.strip())
 
 
 def _parse_rewrite(raw: str, original_query: str) -> RewrittenQuery | None:
+    """Parse a rewriter JSON object.
+
+    Args:
+        raw: Model text.
+        original_query: Question used when ``rewritten_query`` is missing or blank.
+
+    Returns:
+        The rewrite, or ``None`` when the text is not a JSON object.
+    """
     payload = _extract_json_object(raw)
     if payload is None:
         return None
@@ -131,6 +196,15 @@ def _parse_rewrite(raw: str, original_query: str) -> RewrittenQuery | None:
 
 
 def _keyword_list(value: Any) -> list[str]:
+    """Normalize a keyword field to a short unique list.
+
+    Args:
+        value: A string, a list of strings, or another value.
+
+    Returns:
+        Unique keywords in first-seen order, each truncated to 512 characters,
+        with at most 64 items. Comparison is case-insensitive.
+    """
     keywords = _string_list(value)
     trimmed = [item[:_MAX_KEYWORD_CHARS] for item in keywords if item]
     # Preserve order while dropping duplicates.
@@ -146,6 +220,16 @@ def _keyword_list(value: Any) -> list[str]:
 
 
 def _string_list(value: Any) -> list[str]:
+    """Coerce a model field into a list of non-empty strings.
+
+    Args:
+        value: A string split on newlines, commas, and semicolons, a list, or
+            another value.
+
+    Returns:
+        Stripped strings. Non-strings and blank items are dropped. A non-list,
+        non-string value becomes an empty list.
+    """
     if isinstance(value, str):
         value = [part.strip() for part in re.split(r"[\n,;]+", value)]
     if not isinstance(value, list):
@@ -161,12 +245,29 @@ def _string_list(value: Any) -> list[str]:
 
 
 def _confidence(value: Any) -> float:
+    """Clamp a model confidence value to the range 0 through 1.
+
+    Args:
+        value: Candidate confidence. Booleans and non-numbers are rejected.
+
+    Returns:
+        The clamped float, or ``0.0`` when ``value`` is not numeric.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
     return min(1.0, max(0.0, float(value)))
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
+    """Parse one JSON object from model text.
+
+    Args:
+        text: Raw model output. A surrounding markdown fence is stripped, and
+            the first ``{...}`` span is tried when the whole text is not JSON.
+
+    Returns:
+        The object, or ``None`` when no JSON object can be parsed.
+    """
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)

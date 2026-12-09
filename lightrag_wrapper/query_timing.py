@@ -24,12 +24,21 @@ def clear_reported_llm_seconds() -> None:
 
 
 def note_reported_llm_seconds(response: Any) -> None:
-    """Remember the response time attached to one LLM response."""
+    """Remember the response time attached to one LLM response.
+
+    Args:
+        response: LiteLLM or wrapper response. A missing time is stored as
+            ``None``.
+    """
     _reported_llm_seconds.set(reported_llm_seconds(response))
 
 
 def take_reported_llm_seconds() -> float | None:
-    """Return and clear the response time recorded for the current task."""
+    """Return and clear the response time recorded for the current task.
+
+    Returns:
+        The stored duration in seconds, or ``None`` when no call recorded one.
+    """
     value = _reported_llm_seconds.get()
     _reported_llm_seconds.set(None)
     return value
@@ -40,6 +49,12 @@ def reported_llm_seconds(response: Any) -> float | None:
 
     LiteLLM stores that duration on ``_response_ms`` in milliseconds.
     A ``response_time`` field is already in seconds.
+
+    Args:
+        response: Object or mapping that may carry either field.
+
+    Returns:
+        The duration in seconds, or ``None`` when neither field is numeric.
     """
     milliseconds = getattr(response, "_response_ms", None)
     if milliseconds is None and isinstance(response, dict):
@@ -56,7 +71,12 @@ def reported_llm_seconds(response: Any) -> float | None:
 
 
 def times_log_path() -> Path:
-    """Path of the query timing report. ``QUERY_TIMES_LOG`` overrides the default."""
+    """Return the path of the query timing report.
+
+    Returns:
+        ``QUERY_TIMES_LOG`` when that environment variable is set, otherwise
+        the default log under the wrapper data directory.
+    """
     override = os.environ.get("QUERY_TIMES_LOG")
     if override:
         return Path(override)
@@ -65,7 +85,19 @@ def times_log_path() -> Path:
 
 @dataclass(frozen=True)
 class DagCall:
-    """One timed LLM or retrieval call inside a plan node."""
+    """Records one timed LLM or retrieval call inside a plan node.
+
+    Attributes:
+        node_id: Plan node that made the call.
+        node_type: Operation type of that node.
+        step: Short name of the step, such as ``resolve`` or ``retrieve 1``.
+        call_seconds: Wall-clock seconds around the call.
+        response_seconds: Provider-reported duration in seconds, if any.
+        detail: Extra text for the step, such as a resolved search string.
+
+    Instances are frozen. Parallel nodes append these records through
+    ``QueryTiming``, which locks around the shared list.
+    """
 
     node_id: int
     node_type: str
@@ -77,7 +109,23 @@ class DagCall:
 
 @dataclass
 class QueryTiming:
-    """Timings for one answered query. Parallel nodes share this object."""
+    """Collects timings for one answered query.
+
+    Attributes:
+        query: Question text printed at the top of the timing report.
+        rewriter_calls_s: Wall-clock seconds for each rewriter LLM call.
+        decomposer_calls_s: Wall-clock seconds for each decomposer LLM call.
+        dag_llm_call_s: Sum of wall-clock seconds for DAG LLM and retrieval calls.
+        dag_llm_calls: Number of calls included in ``dag_llm_call_s``.
+        dag_llm_response_s: Sum of provider-reported response times.
+        dag_llm_response_samples: How many calls returned a response time.
+        dag_node_s: Sum of node execution seconds.
+        dag_nodes: Number of nodes included in ``dag_node_s``.
+        dag_calls: Per-call records, in the order they were added.
+
+    Parallel plan nodes share one instance. Every mutator takes the instance
+    lock, so callers may add timings from concurrent tasks.
+    """
 
     query: str
     rewriter_calls_s: list[float] = field(default_factory=list)
@@ -92,10 +140,20 @@ class QueryTiming:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def add_rewriter_call(self, call_seconds: float) -> None:
+        """Record one query-rewriter LLM call.
+
+        Args:
+            call_seconds: Wall-clock seconds around the call.
+        """
         with self._lock:
             self.rewriter_calls_s.append(call_seconds)
 
     def add_decomposer_call(self, call_seconds: float) -> None:
+        """Record one query-decomposer LLM call.
+
+        Args:
+            call_seconds: Wall-clock seconds around the call.
+        """
         with self._lock:
             self.decomposer_calls_s.append(call_seconds)
 
@@ -113,8 +171,16 @@ class QueryTiming:
 
         ``call_seconds`` is the wall clock around the call.
         ``response_seconds`` is the ``response_time`` the call returned.
-        ``node_id``, ``node_type``, and ``step`` name that call in the report.
-        ``detail`` is extra text for that step, such as a resolved search string.
+        A per-call line is stored only when ``node_id``, ``node_type``, and
+        ``step`` are all provided.
+
+        Args:
+            call_seconds: Wall-clock seconds around the call.
+            response_seconds: Provider-reported duration, or ``None``.
+            node_id: Plan node that made the call.
+            node_type: Operation type of that node.
+            step: Short name of the step.
+            detail: Extra text for the step, such as a resolved search string.
         """
         with self._lock:
             self.dag_llm_call_s += call_seconds
@@ -135,6 +201,11 @@ class QueryTiming:
                 )
 
     def add_node(self, execution_seconds: float) -> None:
+        """Add one plan node's wall-clock execution time.
+
+        Args:
+            execution_seconds: Seconds from the start of the node to its return.
+        """
         with self._lock:
             self.dag_node_s += execution_seconds
             self.dag_nodes += 1
@@ -146,7 +217,20 @@ def render_query_times(
     dag_executed: bool,
     recorded_at: datetime | None = None,
 ) -> str:
-    """Format one report segment. The query text is the first block."""
+    """Format one timing report segment.
+
+    The query text is the first block. Rewriter and decomposer calls follow.
+    The DAG section says ``not executed`` when the plan did not run.
+
+    Args:
+        timing: Timings collected for the query.
+        dag_executed: Whether the plan executor ran.
+        recorded_at: Timestamp printed in the report. Defaults to the current
+            UTC time.
+
+    Returns:
+        A text block bounded by lines of ``=``.
+    """
     moment = recorded_at or datetime.now(timezone.utc)
     stamp = moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     lines = [
@@ -190,7 +274,12 @@ def render_query_times(
 
 
 def write_query_times(timing: QueryTiming, *, dag_executed: bool) -> None:
-    """Append one report segment to the timing log."""
+    """Append one report segment to the timing log.
+
+    Args:
+        timing: Timings collected for the query.
+        dag_executed: Whether the plan executor ran.
+    """
     path = times_log_path()
     segment = render_query_times(timing, dag_executed=dag_executed)
     with _file_lock:
@@ -200,7 +289,15 @@ def write_query_times(timing: QueryTiming, *, dag_executed: bool) -> None:
 
 
 def _dag_call_lines(calls: list[DagCall]) -> list[str]:
-    """Per-call lines, grouped by plan node and kept in call order."""
+    """Format per-call lines, grouped by plan node and kept in call order.
+
+    Args:
+        calls: Timed DAG calls.
+
+    Returns:
+        An empty list when there are no calls. Otherwise a heading and one
+        block per node.
+    """
     if not calls:
         return []
     grouped: dict[tuple[int, str], list[DagCall]] = {}
@@ -224,6 +321,16 @@ def _dag_call_lines(calls: list[DagCall]) -> list[str]:
 
 
 def _call_lines(label: str, calls: list[float]) -> str:
+    """Format a list of call durations under one label.
+
+    Args:
+        label: Heading, such as ``LLM call time``.
+        calls: Durations in seconds, in call order.
+
+    Returns:
+        ``no call`` when the list is empty, one duration when it has one
+        entry, or a numbered list plus a total.
+    """
     if not calls:
         return f"{label}: no call"
     if len(calls) == 1:
@@ -235,4 +342,12 @@ def _call_lines(label: str, calls: list[float]) -> str:
 
 
 def _seconds(value: float) -> str:
+    """Format a duration for the timing report.
+
+    Args:
+        value: Duration in seconds.
+
+    Returns:
+        The value with three decimal places and an ``s`` suffix.
+    """
     return f"{value:.3f} s"

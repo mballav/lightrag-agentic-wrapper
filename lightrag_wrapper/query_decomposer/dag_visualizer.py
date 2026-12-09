@@ -23,9 +23,21 @@ _NODE_COLORS = {
 
 
 class DAGVisualizer:
-    """Save a retrieval DAG as a PNG whose name ends with the current time."""
+    """Saves a retrieval DAG as a PNG whose name ends with the current time.
+
+    The visualizer has no public attributes. The default directory is fixed
+    at construction and can be overridden per call. Nodes are drawn top to
+    bottom, with an arrow from each dependency to the node that depends on it.
+    Result nodes get a dark frame. The matplotlib backend is set to ``Agg``
+    so saving does not require a display.
+    """
 
     def __init__(self, directory: str | Path = _DEFAULT_DIRECTORY) -> None:
+        """Store the directory used when a call does not pass one.
+
+        Args:
+            directory: Default output directory. It is created on save.
+        """
         self._directory = Path(directory)
 
     def save_dag_visual(
@@ -33,7 +45,17 @@ class DAGVisualizer:
         nodes: list[QueryPlanNode],
         directory: str | Path | None = None,
     ) -> Path:
-        """Draw ``nodes`` and save a PNG named with the current time."""
+        """Draw ``nodes`` and save a PNG named with the current time.
+
+        Args:
+            nodes: Plan nodes to draw. Their ids and dependencies must form
+                the graph the layout walks.
+            directory: Output directory for this call. ``None`` uses the
+                directory from construction.
+
+        Returns:
+            Path of the written PNG, named ``query_dag_<timestamp>.png``.
+        """
         output_dir = self._directory if directory is None else Path(directory)
         output_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -42,7 +64,12 @@ class DAGVisualizer:
         return path
 
     def _write_png(self, nodes: list[QueryPlanNode], path: Path) -> None:
-        """Render the plan top to bottom, with arrows from each dependency."""
+        """Render the plan top to bottom, with arrows from each dependency.
+
+        Args:
+            nodes: Plan nodes to draw.
+            path: PNG path to overwrite or create.
+        """
         import matplotlib
 
         matplotlib.use("Agg")
@@ -90,12 +117,28 @@ class DAGVisualizer:
         plt.close(figure)
 
     def _box_extent(self, node: QueryPlanNode) -> tuple[float, float]:
-        """Half-width and half-height of the box drawn for ``node``."""
+        """Return the half-width and half-height of the box drawn for ``node``.
+
+        Args:
+            node: Plan node. Result nodes are taller.
+
+        Returns:
+            Half-width and half-height in axes coordinates.
+        """
         if node.is_result_node:
             return 0.78, 0.42
         return 0.72, 0.32
 
     def _draw_node(self, axes, node: QueryPlanNode, center_x: float, center_y: float) -> None:
+        """Draw one node box and its id, type, and subquery summary.
+
+        Args:
+            axes: Matplotlib axes that receive the box and text.
+            node: Plan node to draw. Result nodes get a dark frame labeled
+                ``RESULT``.
+            center_x: Horizontal center in axes coordinates.
+            center_y: Vertical center in axes coordinates.
+        """
         from matplotlib.patches import FancyBboxPatch
 
         fill = _NODE_COLORS.get(node.node_type, "#f8fafc")
@@ -164,7 +207,20 @@ class DAGVisualizer:
         nodes: list[QueryPlanNode],
         layers: dict[int, int],
     ) -> dict[int, tuple[float, float]]:
-        """Seat each node under the nodes it depends on, without overlapping boxes."""
+        """Seat each node under the nodes it depends on, without overlapping boxes.
+
+        Root nodes are placed left to right. Later nodes start under the
+        average of their parents, then are pushed right until neighboring
+        boxes keep a fixed gap.
+
+        Args:
+            nodes: Plan nodes to place.
+            layers: Node id to depth, where roots are layer 0.
+
+        Returns:
+            Node id to ``(x, y)``. ``y`` is the negative layer so the roots
+            sit at the top.
+        """
         x_gap = 1.9
         columns: dict[int, list[QueryPlanNode]] = {}
         for node in sorted(nodes, key=lambda item: item.id):
@@ -190,11 +246,27 @@ class DAGVisualizer:
         return {node.id: (horizontal[node.id], -layers[node.id]) for node in nodes}
 
     def _layers(self, nodes: list[QueryPlanNode]) -> dict[int, int]:
-        """Place each node one row below the deepest node it depends on."""
+        """Place each node one row below the deepest node it depends on.
+
+        Args:
+            nodes: Plan nodes. Every dependency id must refer to a node in
+                this list.
+
+        Returns:
+            Node id to depth. Roots are 0.
+        """
         by_id = {node.id: node for node in nodes}
         layers: dict[int, int] = {}
 
         def layer_of(node: QueryPlanNode) -> int:
+            """Return the depth of a node, computing its parents first.
+
+            Args:
+                node: Plan node. A node with no dependencies is layer 0.
+
+            Returns:
+                The stored depth.
+            """
             if node.id in layers:
                 return layers[node.id]
             if not node.depends_on:

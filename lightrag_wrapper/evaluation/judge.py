@@ -41,7 +41,15 @@ You are an expert tasked with evaluating two answers to the same question based 
 
 @dataclass(frozen=True)
 class CriterionJudgment:
-    """One criterion in one presentation order."""
+    """Holds one criterion score from one presentation order.
+
+    Attributes:
+        winner: ``answer 1``, ``answer 2``, or ``tie``.
+        explanation: Judge explanation. Empty when the model omitted it.
+
+    Instances are frozen. The winner names a presentation side, not native or
+    agentic. ``Judgment.agentic_first`` records which system was Answer 1.
+    """
 
     winner: str
     explanation: str
@@ -49,7 +57,16 @@ class CriterionJudgment:
 
 @dataclass(frozen=True)
 class Judgment:
-    """One blinded comparison. ``agentic_first`` records which side was Answer 1."""
+    """Holds one blinded comparison of the two answers.
+
+    Attributes:
+        agentic_first: ``True`` when the agentic answer was presented as
+            Answer 1.
+        criteria: Criterion name to that criterion's winner and explanation.
+            The names are the entries in ``CRITERIA``.
+
+    Instances are frozen. A judgment is discarded when any criterion is missing.
+    """
 
     agentic_first: bool
     criteria: dict[str, CriterionJudgment]
@@ -57,14 +74,33 @@ class Judgment:
 
 @dataclass(frozen=True)
 class CombinedJudgment:
-    """A criterion win counts only when both presentation orders agree."""
+    """Combines both presentation orders into one winner per criterion.
+
+    Attributes:
+        winners: Criterion name to ``agentic``, ``native``, or ``tie``. A
+            criterion is a tie unless both orders name the same system.
+        judgments: The agentic-first judgment and the native-first judgment,
+            in that call order.
+
+    Instances are frozen.
+    """
 
     winners: dict[str, str]
     judgments: tuple[Judgment, Judgment]
 
 
 def render_judge_prompt(question: str, answer_1: str, answer_2: str) -> str:
-    """User message from LightRAG's batch evaluation, for one presentation order."""
+    """Build the user message from LightRAG's batch evaluation.
+
+    Args:
+        question: Question both answers address.
+        answer_1: Answer presented as Answer 1.
+        answer_2: Answer presented as Answer 2.
+
+    Returns:
+        The user message for one presentation order. It asks for comprehensiveness,
+        diversity, empowerment, and an overall winner.
+    """
     return f"""
 You will evaluate two answers to the same question based on three criteria: **Comprehensiveness**, **Diversity**, and **Empowerment**.
 
@@ -111,7 +147,15 @@ Output your evaluation in the following JSON format:
 
 
 def parse_judgment(raw: str, *, agentic_first: bool) -> Judgment | None:
-    """Parse one judge JSON object. Return None when a criterion is missing."""
+    """Parse one judge JSON object.
+
+    Args:
+        raw: Model text.
+        agentic_first: Whether the agentic answer was presented as Answer 1.
+
+    Returns:
+        The judgment, or ``None`` when a criterion block or winner is missing.
+    """
     payload = _json_object(raw)
     if payload is None:
         return None
@@ -132,7 +176,16 @@ def parse_judgment(raw: str, *, agentic_first: bool) -> Judgment | None:
 
 
 def combine_judgments(first: Judgment, second: Judgment) -> CombinedJudgment:
-    """Map both orders onto native, agentic, or tie."""
+    """Map both presentation orders onto native, agentic, or tie.
+
+    Args:
+        first: Judgment from one presentation order.
+        second: Judgment from the opposite presentation order.
+
+    Returns:
+        A combined judgment. A criterion is a tie unless both orders name the
+        same system.
+    """
     winners: dict[str, str] = {}
     for name in CRITERIA:
         left = _system(first.criteria[name].winner, agentic_first=first.agentic_first)
@@ -142,6 +195,15 @@ def combine_judgments(first: Judgment, second: Judgment) -> CombinedJudgment:
 
 
 def _system(winner: str, *, agentic_first: bool) -> str:
+    """Map an Answer 1 or Answer 2 winner onto a system name.
+
+    Args:
+        winner: ``answer 1``, ``answer 2``, or ``tie``.
+        agentic_first: Whether the agentic answer was Answer 1.
+
+    Returns:
+        ``agentic``, ``native``, or ``tie``.
+    """
     if winner == "tie":
         return "tie"
     agentic_is_answer_1 = winner == "answer 1"
@@ -151,6 +213,15 @@ def _system(winner: str, *, agentic_first: bool) -> str:
 
 
 def _winner(value: Any) -> str | None:
+    """Normalize a judge winner string.
+
+    Args:
+        value: Winner text such as ``Answer 1``, ``2``, or ``Tie``.
+
+    Returns:
+        ``answer 1``, ``answer 2``, or ``tie``, or ``None`` when the text is
+        not one of those.
+    """
     if not isinstance(value, str):
         return None
     folded = value.strip().casefold()
@@ -164,6 +235,15 @@ def _winner(value: Any) -> str | None:
 
 
 def _block(payload: dict[str, Any], name: str) -> dict[str, Any] | None:
+    """Find a criterion object, accepting a ``winner`` suffix and underscores.
+
+    Args:
+        payload: Judge JSON object.
+        name: Criterion name, such as ``Overall``.
+
+    Returns:
+        The criterion mapping, or ``None`` when no matching object is present.
+    """
     folded_name = name.casefold()
     aliases = {folded_name, f"{folded_name} winner"}
     for key, value in payload.items():
@@ -174,6 +254,15 @@ def _block(payload: dict[str, Any], name: str) -> dict[str, Any] | None:
 
 
 def _json_object(raw: str) -> dict[str, Any] | None:
+    """Parse one JSON object from judge text.
+
+    Args:
+        raw: Model text. A surrounding markdown fence is stripped, and the
+            first ``{...}`` span is tried when the whole text is not JSON.
+
+    Returns:
+        The object, or ``None`` when no JSON object can be parsed.
+    """
     cleaned = raw.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)

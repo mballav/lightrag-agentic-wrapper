@@ -54,7 +54,15 @@ Rules:
 
 
 class QueryModeRouter:
-    """Decide a LightRAG ``QueryMode`` from the user query via an LLM call."""
+    """Chooses a LightRAG query mode for one retrieval subquery.
+
+    The router has no public attributes. The LLM client and the fallback mode
+    are fixed at construction. ``bypass`` is never selected. A failed or
+    unusable model response returns the default mode instead of raising.
+
+    Subclassing is not required. Replace the instance when a different routing
+    policy is needed.
+    """
 
     def __init__(
         self,
@@ -62,11 +70,28 @@ class QueryModeRouter:
         *,
         default_mode: QueryMode = _DEFAULT_MODE,
     ) -> None:
+        """Store the LLM client and the mode used when routing cannot decide.
+
+        Args:
+            llm: LLM client. Routing calls its cheap model.
+            default_mode: Mode returned for a blank query or an unusable model
+                response. Defaults to ``mix``.
+        """
         self._llm = llm
         self._default_mode = default_mode
 
     async def route(self, query: str) -> QueryMode:
-        """Return the best LightRAG mode for ``query``."""
+        """Return the best LightRAG mode for ``query``.
+
+        Asks the cheap model for a JSON mode choice. A blank query, an LLM
+        error, or a payload outside the routable modes returns the default.
+
+        Args:
+            query: Retrieval subquery, often worded as a request for passages.
+
+        Returns:
+            One of ``local``, ``global``, ``hybrid``, ``naive``, or ``mix``.
+        """
         cleaned = query.strip()
         if not cleaned:
             return self._default_mode
@@ -104,6 +129,18 @@ class QueryModeRouter:
         return mode
 
     def _parse_mode(self, raw: str) -> QueryMode | None:
+        """Read a query mode from a model response.
+
+        Accepts a JSON object with a ``mode`` field, or a bare mode token when
+        the model ignored the JSON instruction. ``bypass`` and unknown names
+        are rejected.
+
+        Args:
+            raw: Model text.
+
+        Returns:
+            A routable mode, or ``None`` when the text cannot be followed.
+        """
         payload = _extract_json_object(raw)
         if payload is None:
             # Fall back to a bare mode token if the model ignored JSON.
@@ -127,6 +164,15 @@ class QueryModeRouter:
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
+    """Parse one JSON object from model text.
+
+    Args:
+        text: Raw model output. A surrounding markdown fence is stripped, and
+            the first ``{...}`` span is tried when the whole text is not JSON.
+
+    Returns:
+        The object, or ``None`` when no JSON object can be parsed.
+    """
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)

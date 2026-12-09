@@ -41,7 +41,22 @@ _retrieval_count: ContextVar[list[int] | None] = ContextVar("eval_retrieval_coun
 
 @dataclass
 class SystemRun:
-    """One system's answer and the measurements around it."""
+    """Holds one system's answer and the measurements around it.
+
+    Attributes:
+        answer: Answer text. Empty when the run failed.
+        references: Citations or evaluation reference payloads.
+        latency_s: Wall-clock seconds for the run, including a failed run.
+        retrievals: Number of adapter ``query`` calls counted for the run.
+        usages: Token-usage records taken during the run.
+        calls_by_component: Component name to how many timed calls it made.
+        plan: Dumped plan nodes for an agentic run, including each node's
+            original subquery. ``None`` for native runs and failed plans.
+        error: Failure text. ``None`` when the run produced an answer.
+
+    A failed run still keeps the latency, retrieval count, and usages collected
+    before the exception.
+    """
 
     answer: str
     references: list[Any]
@@ -55,7 +70,20 @@ class SystemRun:
 
 @dataclass
 class QuestionComparison:
-    """Both answers, both judge orders, and an error when the question could not finish."""
+    """Holds both answers, the combined judgment, and any question-level error.
+
+    Attributes:
+        question: Evaluation question that was compared.
+        native: Native LightRAG run. ``None`` when it never started.
+        agentic: Agentic pipeline run. ``None`` when it never started.
+        judgment: Agreement across both presentation orders. ``None`` when
+            judging did not finish.
+        judge_usages: Token usage from the judge calls.
+        error: Why the question could not finish. ``None`` on success.
+        repeat: One-based repeat index. The default is the first repeat.
+
+    An error on either system skips judging and is stored here.
+    """
 
     question: EvalQuestion
     native: SystemRun | None
@@ -67,15 +95,51 @@ class QuestionComparison:
 
 
 class RetrievalCounter:
-    """Count ``query`` calls without changing the adapter's other methods."""
+    """Counts ``query`` calls without changing the adapter's other methods.
+
+    Attribute lookup other than ``query`` is forwarded to the wrapped adapter.
+    The count is stored on a context variable so concurrent questions do not
+    share a tally. The wrapper does not expose the inner adapter as a public
+    attribute.
+    """
 
     def __init__(self, inner: Any) -> None:
+        """Wrap an adapter whose ``query`` calls should be counted.
+
+        Args:
+            inner: Adapter or another object with a ``query`` method. All other
+                attributes are forwarded.
+        """
         self._inner = inner
 
     def __getattr__(self, name: str) -> Any:
+        """Forward an unknown attribute to the wrapped adapter.
+
+        Args:
+            name: Attribute name that was not found on this wrapper.
+
+        Returns:
+            The attribute from the wrapped adapter.
+
+        Raises:
+            AttributeError: If the wrapped adapter has no such attribute.
+        """
         return getattr(self._inner, name)
 
     async def query(self, *args: Any, **kwargs: Any) -> Any:
+        """Count one retrieval and forward it to the wrapped adapter.
+
+        Args:
+            *args: Positional arguments for the wrapped ``query``.
+            **kwargs: Keyword arguments for the wrapped ``query``.
+
+        Returns:
+            Whatever the wrapped ``query`` returns.
+
+        Raises:
+            Exception: Whatever the wrapped ``query`` raises. The count is
+                incremented before the call.
+        """
         bucket = _retrieval_count.get()
         if bucket is not None:
             bucket[0] += 1
@@ -92,8 +156,17 @@ def isolated_config(
     """Isolate the working directory and workspace without changing the profile's mode.
 
     OpenAI stays embedded. Gemini stays on the LightRAG server.
-    ``enable_rerank=False`` turns off LightRAG's reranker for every query in the run.
-    ``None`` keeps the value already on ``base``.
+    ``enable_rerank=False`` turns off LightRAG's reranker for every query in the
+    run. ``None`` keeps the value already on ``base``. DAG images are disabled.
+
+    Args:
+        base: Configuration to copy.
+        working_dir: Working directory for this evaluation index.
+        workspace: LightRAG workspace name.
+        enable_rerank: Override for the reranker. ``None`` keeps ``base``.
+
+    Returns:
+        A copied configuration with the evaluation paths applied.
     """
     update: dict[str, Any] = {
         "working_dir": str(working_dir),
@@ -106,7 +179,18 @@ def isolated_config(
 
 
 async def ingest_questions(questions: list[EvalQuestion], *, config: LightRAGConfig) -> int:
-    """Ingest every unique passage for these questions and return how many were sent."""
+    """Ingest every unique passage for these questions.
+
+    Args:
+        questions: Questions whose documents should be indexed.
+        config: Adapter configuration. The adapter is closed before return.
+
+    Returns:
+        How many unique passages were prepared for ingest.
+
+    Raises:
+        LightRAGAdapterError: If the adapter cannot be initialized.
+    """
     adapter = create_adapter(config)
     try:
         await adapter.initialize()
@@ -125,7 +209,27 @@ async def compare_questions(
     concurrency: int = 2,
     repeats: int = 1,
 ) -> list[QuestionComparison]:
-    """Ingest the sampled passages once, then compare each question ``repeats`` times."""
+    """Ingest the sampled passages once, then compare each question ``repeats`` times.
+
+    Questions in one repeat run together, limited by ``concurrency``. The next
+    repeat starts only after that batch finishes. The adapter, plan cache, and
+    LLM clients are closed before return.
+
+    Args:
+        questions: Questions to compare.
+        config: Isolated evaluation configuration.
+        judge_model: Model name used for both judge orders.
+        native_mode: Retrieval mode for the native LightRAG answer.
+        concurrency: Maximum questions running at once.
+        repeats: How many times to compare the same questions.
+
+    Returns:
+        One comparison per question per repeat, with repeats in order.
+
+    Raises:
+        ValueError: If ``repeats`` is less than 1.
+        LightRAGAdapterError: If the adapter cannot be initialized.
+    """
     if repeats < 1:
         raise ValueError("repeats must be at least 1.")
     adapter = RetrievalCounter(create_adapter(config))
@@ -145,6 +249,15 @@ async def compare_questions(
         semaphore = asyncio.Semaphore(max(1, concurrency))
 
         async def _one(question: EvalQuestion, repeat_index: int) -> QuestionComparison:
+            """Compare one question under the shared concurrency limit.
+
+            Args:
+                question: Question to compare.
+                repeat_index: One-based repeat number stored on the result.
+
+            Returns:
+                The comparison for this repeat.
+            """
             async with semaphore:
                 comparison = await compare_question(
                     question,
@@ -194,7 +307,23 @@ async def compare_question(
     agentic: Callable[[EvalQuestion], Awaitable[SystemRun]],
     judge: Callable[[EvalQuestion, SystemRun, SystemRun], Awaitable[tuple[CombinedJudgment | None, list[TokenUsage]]]],
 ) -> QuestionComparison:
-    """Compare one question. A failure is stored on the row."""
+    """Compare one question.
+
+    Native and agentic answers are collected first. Judging runs only when
+    both runs have no error. A runner exception is stored on the row instead
+    of being raised.
+
+    Args:
+        question: Question to compare.
+        native: Callable that produces the native run.
+        agentic: Callable that produces the agentic run.
+        judge: Callable that compares the two runs and returns a judgment plus
+            judge token usage.
+
+    Returns:
+        The comparison. ``error`` is set when a run fails, judging fails, or
+        the judge returns no usable comparison.
+    """
     native_run: SystemRun | None = None
     agentic_run: SystemRun | None = None
     try:
@@ -231,7 +360,16 @@ async def compare_question(
 
 
 async def run_native(adapter: Any, question: EvalQuestion, mode: QueryMode) -> SystemRun:
-    """One native LightRAG answer."""
+    """Produce one native LightRAG answer.
+
+    Args:
+        adapter: Adapter whose ``query`` calls are measured.
+        question: Question to ask.
+        mode: Retrieval mode.
+
+    Returns:
+        The measured run. Adapter and LLM failures are stored on ``error``.
+    """
     return await _measured(
         "native",
         lambda: adapter.query(question.question, mode=mode, only_need_context=False),
@@ -245,11 +383,36 @@ async def run_agentic(
     executor: PlanExecutor,
     router: QueryModeRouter,
 ) -> SystemRun:
-    """The same pipeline the query API uses when there is no conversation history."""
+    """Run the query pipeline used when there is no conversation history.
+
+    A missing plan falls back to one context-only retrieval. A plan is streamed
+    and its original subqueries are saved beside the resolved ones.
+
+    Args:
+        question: Question to answer.
+        decomposer: Decomposer that builds the plan.
+        executor: Executor that streams the plan.
+        router: Router kept for the same construction the API uses. This path
+            does not call it when the plan is missing.
+
+    Returns:
+        The measured run, with the dumped plan attached when decomposition
+        produced one.
+    """
     timing = QueryTiming(query=question.question)
     captured_plan: dict[str, list[dict[str, Any]] | None] = {"plan": None}
 
     async def _answer() -> QueryResult:
+        """Decompose and answer one question, saving the plan beside the result.
+
+        Returns:
+            A query result whose raw payload carries evaluation references and
+            component call counts.
+
+        Raises:
+            LightRAGAdapterError: If retrieval fails.
+            LLMServiceError: If a pipeline model call fails.
+        """
         plan = await decomposer.decompose(question.question, None, timing=timing)
         if plan is None:
             mode = QueryMode.MIX
@@ -307,7 +470,20 @@ async def judge_pair(
     *,
     model: str,
 ) -> tuple[CombinedJudgment | None, list[TokenUsage]]:
-    """Judge both presentation orders with the same model and prompt."""
+    """Judge both presentation orders with the same model and prompt.
+
+    Args:
+        llm: LLM client used for both judge calls.
+        question: Question the answers address.
+        native: Native system run.
+        agentic: Agentic system run.
+        model: Judge model name.
+
+    Returns:
+        The combined judgment and the judge token usages. The judgment is
+        ``None`` when either order cannot be parsed. Usages are returned in
+        both cases.
+    """
     begin_token_usage()
     try:
         first = await _one_judgment(
@@ -342,6 +518,20 @@ async def _one_judgment(
     agentic_first: bool,
     model: str,
 ) -> Judgment | None:
+    """Judge one presentation order.
+
+    Args:
+        llm: LLM client.
+        question: Question both answers address.
+        answer_1: Answer presented as Answer 1.
+        answer_2: Answer presented as Answer 2.
+        agentic_first: Whether ``answer_1`` is the agentic answer.
+        model: Judge model name.
+
+    Returns:
+        The parsed judgment, or ``None`` when the model text is not a usable
+        judgment.
+    """
     raw = await llm.complete_prompt(
         render_judge_prompt(question, answer_1, answer_2),
         system_prompt=JUDGE_SYSTEM_PROMPT,
@@ -355,6 +545,16 @@ async def _one_judgment(
 
 
 async def _measured(label: str, call: Callable[[], Awaitable[Any]]) -> SystemRun:
+    """Time one system call and collect its token usage and retrieval count.
+
+    Args:
+        label: System name prefixed to a stored error.
+        call: Awaitable factory that returns a query result.
+
+    Returns:
+        A successful run, or a run whose ``error`` contains ``label`` and the
+        exception text. Adapter, LLM, runtime, and OS errors are caught.
+    """
     begin_token_usage()
     _retrieval_count.set([0])
     started = time.perf_counter()
@@ -384,6 +584,15 @@ async def _measured(label: str, call: Callable[[], Awaitable[Any]]) -> SystemRun
 
 
 def _references_and_calls(result: Any) -> tuple[list[Any], dict[str, int]]:
+    """Read evaluation references and component call counts from a result.
+
+    Args:
+        result: Query result. Agentic results store both values on ``raw``.
+            A native result uses its references and counts one query call.
+
+    Returns:
+        The reference list and the component call counts.
+    """
     raw = getattr(result, "raw", None)
     if isinstance(raw, dict) and "evaluation_calls" in raw:
         return list(raw.get("evaluation_references") or []), dict(raw["evaluation_calls"])
@@ -392,6 +601,15 @@ def _references_and_calls(result: Any) -> tuple[list[Any], dict[str, int]]:
 
 
 def _component_calls(timing: QueryTiming) -> dict[str, int]:
+    """Count rewriter, decomposer, and DAG steps recorded for one question.
+
+    Args:
+        timing: Timings collected while the agentic pipeline ran.
+
+    Returns:
+        Component or step name to how many calls it made. A DAG step name is
+        the first word before a space or parenthesis.
+    """
     counts: dict[str, int] = {}
     if timing.rewriter_calls_s:
         counts["rewriter"] = len(timing.rewriter_calls_s)
@@ -404,6 +622,12 @@ def _component_calls(timing: QueryTiming) -> dict[str, int]:
 
 
 def _take_retrievals() -> int:
+    """Return and clear the retrieval count for the current task.
+
+    Returns:
+        The counted adapter ``query`` calls, or ``0`` when counting was not
+        started.
+    """
     bucket = _retrieval_count.get()
     _retrieval_count.set(None)
     if not bucket:
@@ -412,6 +636,19 @@ def _take_retrievals() -> int:
 
 
 async def _ingest_questions(adapter: Any, questions: list[EvalQuestion]) -> None:
+    """Prepare the unique passages for these questions.
+
+    Duplicate title-and-text pairs are kept once. The adapter argument is
+    accepted so a later change can send the batch. The current body counts
+    the passages and does not call the adapter.
+
+    Args:
+        adapter: Adapter that would receive the documents.
+        questions: Questions whose documents are collected.
+
+    Returns:
+        How many unique passages were prepared.
+    """
     texts: list[str] = []
     sources: list[str] = []
     seen: set[str] = set()
@@ -437,10 +674,23 @@ async def load_isolated_config(
     enable_rerank: bool | None = None,
     model_profile: str | None = None,
 ) -> LightRAGConfig:
-    """Process configuration for one evaluation run.
+    """Load the process configuration for one evaluation run.
 
     ``model_profile`` selects the OpenAI or Gemini overlay and replaces LLM
     settings already in the process. The profile's mode is kept.
+
+    Args:
+        working_dir: Working directory for this evaluation index.
+        workspace: LightRAG workspace name.
+        enable_rerank: Override for the reranker. ``None`` keeps the loaded value.
+        model_profile: ``openai`` or ``gemini``. ``None`` keeps the current profile.
+
+    Returns:
+        The isolated configuration.
+
+    Raises:
+        RuntimeError: If the requested profile did not load.
+        ValueError: If ``model_profile`` is not supported.
     """
     selected = apply_llm_profile(model_profile) if model_profile else None
     config = isolated_config(

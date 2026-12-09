@@ -32,14 +32,39 @@ logger = get_logger(__name__)
 
 
 class EmbeddedLightRAGAdapter(LightRAGAdapter):
-    """Talks to LightRAG through the Python SDK in the same process."""
+    """Talks to LightRAG through the Python SDK in the same process.
+
+    Attributes:
+        config: Settings inherited from ``LightRAGAdapter``.
+
+    The SDK instance and its LLM client are created by ``initialize`` and
+    cleared by ``aclose``. Ingest waits for indexing inside the SDK, so the
+    ``wait`` flag is ignored. Only UTF-8 text files can be ingested.
+    """
 
     def __init__(self, config: LightRAGConfig) -> None:
+        """Store configuration and leave the SDK unopened.
+
+        Args:
+            config: Settings for storage, models, and chunking. Bindings are
+                checked when ``initialize`` runs, not here.
+        """
         super().__init__(config)
         self._rag: Any = None
         self._llm: LLMService | None = None
 
     async def initialize(self) -> None:
+        """Create the in-process LightRAG instance and open its storages.
+
+        Ensures the working directory exists, rejects unsupported bindings,
+        exports storage credentials into the process environment, and builds
+        LightRAG with this adapter's LLM and embedding functions. A second
+        call does nothing while the instance is still open.
+
+        Raises:
+            LightRAGAdapterError: If the bindings are unsupported, the SDK is
+                not installed, or storage initialization fails.
+        """
         if self._rag is not None:
             return
 
@@ -98,6 +123,11 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
         )
 
     async def aclose(self) -> None:
+        """Stop LightRAG workers, finalize storages, and drop the SDK instance.
+
+        Does nothing when ``initialize`` never completed. The LLM client is
+        cleared even when storage finalization fails.
+        """
         if self._rag is None:
             self._llm = None
             return
@@ -109,6 +139,15 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
             self._llm = None
 
     def _require_rag(self) -> Any:
+        """Return the open LightRAG SDK instance.
+
+        Returns:
+            The ``LightRAG`` object created by ``initialize``.
+
+        Raises:
+            LightRAGAdapterError: If ``initialize`` has not been called or
+                ``aclose`` has already run.
+        """
         if self._rag is None:
             raise LightRAGAdapterError(
                 "Adapter is not initialized. Call await adapter.initialize() first."
@@ -122,6 +161,25 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
         sources: Sequence[str] | None = None,
         wait: bool | None = None,
     ) -> IngestResult:
+        """Index text documents through ``LightRAG.ainsert``.
+
+        Strips each document, rejects an empty body, and indexes before
+        returning. ``wait`` is ignored because the SDK call does not return
+        until indexing finishes. Langfuse is suppressed for the model calls
+        made during ingest.
+
+        Args:
+            texts: Document bodies.
+            sources: Source labels aligned with ``texts``.
+            wait: Accepted for the shared signature and ignored.
+
+        Returns:
+            A success result. The SDK does not assign a track id.
+
+        Raises:
+            LightRAGAdapterError: If the adapter is closed, a document is empty,
+                or the SDK insert fails.
+        """
         del wait  # SDK insert is synchronous with respect to indexing.
         rag = self._require_rag()
         documents = [text.strip() for text in texts]
@@ -151,6 +209,19 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
         source: str | None = None,
         wait: bool | None = None,
     ) -> IngestResult:
+        """Index one UTF-8 text file by delegating to ``ingest_files``.
+
+        Args:
+            path: Text file to read.
+            source: Source label. ``None`` uses the file name.
+            wait: Accepted for the shared signature and ignored.
+
+        Returns:
+            The combined result for that single file.
+
+        Raises:
+            LightRAGAdapterError: If the file is missing or is not UTF-8 text.
+        """
         sources = [source] if source else None
         return await self.ingest_files([path], sources=sources, wait=wait)
 
@@ -161,6 +232,20 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
         sources: Sequence[str] | None = None,
         wait: bool | None = None,
     ) -> IngestResult:
+        """Read UTF-8 files and index their text.
+
+        Args:
+            paths: Text files to read.
+            sources: Source labels aligned with ``paths``.
+            wait: Accepted for the shared signature and ignored.
+
+        Returns:
+            The result of indexing the file bodies.
+
+        Raises:
+            LightRAGAdapterError: If a file is missing or is not UTF-8 text.
+            ValueError: If ``paths`` is empty or ``sources`` has the wrong length.
+        """
         files, source_list = await self._normalize_file_batch(paths, sources)
         documents: list[str] = []
         names: list[str] = []
@@ -191,6 +276,30 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
         high_level_keywords: list[str] | None = None,
         low_level_keywords: list[str] | None = None,
     ) -> QueryResult:
+        """Query the in-process LightRAG instance.
+
+        Builds a ``QueryParam`` from the resolved mode and the configured
+        retrieval budgets, dropping fields this SDK version does not accept.
+        ``aquery_llm`` is preferred so chunk metadata is kept. ``aquery`` is
+        used when that method is absent.
+
+        Args:
+            query: Search text.
+            mode: Retrieval mode, or ``None`` for the configured default.
+            only_need_context: When ``True``, ask LightRAG for context only.
+            user_prompt: Extra instruction forwarded to LightRAG.
+            conversation_history: Earlier turns forwarded to LightRAG.
+            include_references: Whether citations are copied onto the result.
+            high_level_keywords: Broad keywords forwarded as ``hl_keywords``.
+            low_level_keywords: Concrete keywords forwarded as ``ll_keywords``.
+
+        Returns:
+            The response text, mode, references, and the raw SDK payload.
+
+        Raises:
+            LightRAGAdapterError: If the adapter is closed, the SDK is missing,
+                or the query fails.
+        """
         rag = self._require_rag()
         resolved_mode = self.resolve_mode(mode)
 
@@ -236,6 +345,18 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
         self,
         track_id: str,
     ) -> list[DocumentIngestStatus]:
+        """Load documents for one track through ``aget_docs_by_track_id``.
+
+        Args:
+            track_id: Track id to fetch.
+
+        Returns:
+            Document rows. An empty mapping from the SDK becomes an empty list.
+
+        Raises:
+            LightRAGAdapterError: If the adapter is closed, this SDK build has
+                no track lookup, the call fails, or the payload is not a mapping.
+        """
         rag = self._require_rag()
         if not hasattr(rag, "aget_docs_by_track_id"):
             raise LightRAGAdapterError(
@@ -265,6 +386,24 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
         page: int,
         page_size: int,
     ) -> tuple[list[DocumentIngestStatus], int, dict[str, int], bool]:
+        """Load one page of processed documents from document-status storage.
+
+        Calls ``get_docs_paginated`` with the status-filter parameter this SDK
+        version accepts, keeps only ``processed`` rows, and reads status counts
+        from the storage when that method exists.
+
+        Args:
+            page: One-based page number.
+            page_size: Maximum documents to request.
+
+        Returns:
+            Processed documents, the processed total, status counts, and
+            whether another page exists.
+
+        Raises:
+            LightRAGAdapterError: If the adapter is closed, this SDK build
+                cannot list documents, or the page call fails.
+        """
         rag = self._require_rag()
         doc_status = getattr(rag, "doc_status", None)
         if doc_status is None or not hasattr(doc_status, "get_docs_paginated"):
@@ -310,6 +449,15 @@ class EmbeddedLightRAGAdapter(LightRAGAdapter):
 
 
 async def _status_counts(doc_status: Any) -> dict[str, int]:
+    """Read document-status counts from the SDK storage.
+
+    Args:
+        doc_status: LightRAG document-status storage, or ``None``.
+
+    Returns:
+        Status name to count. An empty mapping is returned when the storage
+        has no counter or the counter call fails.
+    """
     counter = getattr(doc_status, "get_all_status_counts", None) or getattr(
         doc_status, "get_status_counts", None
     )
@@ -329,6 +477,10 @@ async def _shutdown_lightrag_workers(rag: Any) -> None:
     Cancelling those tasks does not make them finish: a worker that is inside
     a model call handles the cancellation and keeps looping. Closing their
     queues lets the evaluation process exit after the storages are finalized.
+
+    Args:
+        rag: Open LightRAG instance. Role LLM states, the embedding function,
+            and the rerank function are shut down when they expose a queue.
     """
     states = getattr(rag, "_role_llm_states", None)
     if isinstance(states, dict):
@@ -339,6 +491,12 @@ async def _shutdown_lightrag_workers(rag: Any) -> None:
 
 
 async def _shutdown_worker_queue(func: Any) -> None:
+    """Close one LightRAG worker queue without waiting for in-flight calls.
+
+    Args:
+        func: Callable that may expose ``shutdown``, or wrap another callable
+            that does. Objects without ``shutdown`` are ignored.
+    """
     shutdown = getattr(func, "shutdown", None)
     if shutdown is None:
         shutdown = getattr(getattr(func, "func", None), "shutdown", None)
@@ -348,7 +506,12 @@ async def _shutdown_worker_queue(func: Any) -> None:
 
 
 def _export_storage_env(config: LightRAGConfig) -> None:
-    """Push storage connection settings into os.environ for the LightRAG SDK."""
+    """Push storage connection settings into ``os.environ`` for the LightRAG SDK.
+
+    Args:
+        config: Settings whose Postgres, Neo4j, and Milvus values are copied.
+            ``None`` values are skipped so an existing process value remains.
+    """
     values: dict[str, str | None] = {
         "POSTGRES_HOST": config.postgres_host,
         "POSTGRES_PORT": str(config.postgres_port),
@@ -372,7 +535,16 @@ def _export_storage_env(config: LightRAGConfig) -> None:
 
 
 def _supported_kwargs(target: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Drop kwargs that the installed LightRAG version does not accept."""
+    """Drop kwargs that the installed LightRAG version does not accept.
+
+    Args:
+        target: Dataclass or callable whose accepted names are inspected.
+        kwargs: Candidate arguments.
+
+    Returns:
+        The subset of ``kwargs`` the target can accept. All kwargs are kept
+        when the signature cannot be read or accepts ``**kwargs``.
+    """
     import inspect
     from dataclasses import fields, is_dataclass
 
@@ -394,6 +566,16 @@ def _supported_kwargs(target: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
 def _normalize_query_output(
     raw: Any, include_references: bool
 ) -> tuple[str, list[Reference] | None]:
+    """Turn an SDK query payload into response text and citations.
+
+    Args:
+        raw: String, mapping, or other value returned by the SDK.
+        include_references: Whether to parse citations from a mapping payload.
+
+    Returns:
+        Response text and citations. A non-mapping payload has no citations.
+        A mapping without a known text field is JSON-encoded.
+    """
     if isinstance(raw, str):
         return raw, None
     if not isinstance(raw, dict):
@@ -413,7 +595,18 @@ def _normalize_query_output(
 
 
 def _references_from_payload(raw: dict[str, Any]) -> list[Reference] | None:
-    """Prefer chunk text. The SDK's reference list is only an id and a file path."""
+    """Read citations from an SDK query payload.
+
+    The reference list is used as returned. Chunk text is not substituted for
+    that list.
+
+    Args:
+        raw: SDK query mapping. A nested ``data`` mapping is checked when the
+            top-level payload has no ``references`` list.
+
+    Returns:
+        Validated references, or ``None`` when no reference list is present.
+    """
     data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
     # chunks = data.get("chunks") if isinstance(data.get("chunks"), list) else []
     # from_chunks = [_reference_from_chunk(chunk) for chunk in chunks if isinstance(chunk, dict)]
@@ -429,6 +622,15 @@ def _references_from_payload(raw: dict[str, Any]) -> list[Reference] | None:
 
 
 def _reference_from_chunk(chunk: dict[str, Any]) -> Reference | None:
+    """Build a citation from one SDK chunk mapping.
+
+    Args:
+        chunk: Chunk with optional ``content``, ``reference_id``, ``chunk_id``,
+            and ``file_path``.
+
+    Returns:
+        A reference, or ``None`` when the chunk has no content, path, or id.
+    """
     content = chunk.get("content")
     if isinstance(content, str):
         pieces = [content] if content.strip() else []

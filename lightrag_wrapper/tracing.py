@@ -24,19 +24,36 @@ _suppress_langfuse: ContextVar[bool] = ContextVar("suppress_langfuse", default=F
 
 
 def langfuse_tracing_enabled() -> bool:
-    """True only when ``LANGFUSE_TRACING_ENABLED`` is an explicit true value."""
+    """Report whether Langfuse tracing is turned on.
+
+    Returns:
+        ``True`` only when ``LANGFUSE_TRACING_ENABLED`` is ``1``, ``true``,
+        ``yes``, or ``on``. Any other value, including an unset variable, is
+        off.
+    """
     raw = os.getenv("LANGFUSE_TRACING_ENABLED", "false")
     return raw.strip().lower() in _TRUE
 
 
 def langfuse_suppressed() -> bool:
-    """True while an ingest call has turned Langfuse off for its model calls."""
+    """Report whether the current task has turned Langfuse off.
+
+    Returns:
+        ``True`` while an ingest call is inside ``without_langfuse``.
+    """
     return _suppress_langfuse.get()
 
 
 @contextmanager
 def without_langfuse() -> Iterator[None]:
-    """Skip Langfuse for model calls made inside this block, including child tasks."""
+    """Skip Langfuse for model calls made inside this block.
+
+    The flag is stored on a context variable, so tasks created inside the
+    block inherit it. The previous value is restored on exit.
+
+    Yields:
+        Control to the caller for the duration of the suppressed block.
+    """
     token = _suppress_langfuse.set(True)
     try:
         yield
@@ -49,13 +66,22 @@ def apply_call_tracing(kwargs: dict[str, Any]) -> None:
 
     ``no-log`` is per request, so a query running at the same time still follows
     ``LANGFUSE_TRACING_ENABLED``. When that flag is off there is no callback to skip.
+
+    Args:
+        kwargs: LiteLLM call arguments, updated in place when tracing should
+            be skipped for this call.
     """
     if langfuse_suppressed() and langfuse_tracing_enabled():
         kwargs["no-log"] = True
 
 
 def apply_litellm_tracing(litellm: Any) -> None:
-    """Add or remove the LiteLLM Langfuse callback to match the env flag."""
+    """Add or remove the LiteLLM Langfuse callback to match the env flag.
+
+    Args:
+        litellm: The imported LiteLLM module. Its ``callbacks`` list is updated
+            in place. A change of enabled state is logged once.
+    """
     global _litellm_tracing
     enabled = langfuse_tracing_enabled()
     current = list(getattr(litellm, "callbacks", None) or [])
@@ -71,7 +97,12 @@ def apply_litellm_tracing(litellm: Any) -> None:
 
 
 def langgraph_callbacks() -> list[Any]:
-    """LangGraph callbacks for one plan run. Empty when tracing is off."""
+    """Return LangGraph callbacks for one plan run.
+
+    Returns:
+        A one-item list holding the shared Langfuse callback handler, or an
+        empty list when tracing is off. The handler is created on first use.
+    """
     global _langgraph_handler
     if not langfuse_tracing_enabled():
         return []

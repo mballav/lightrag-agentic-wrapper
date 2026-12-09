@@ -11,7 +11,15 @@ from lightrag_wrapper.models import IngestResult
 
 
 def make_document_source(hint: str | None = None) -> str:
-    """Build a unique, path-like source id that LightRAG will accept."""
+    """Build a unique, path-like source id that LightRAG will accept.
+
+    Args:
+        hint: Desired file name. Missing, ``.``, and ``..`` become
+            ``document.txt``. A name without a suffix gets ``.txt``.
+
+    Returns:
+        A source under ``ingested/`` prefixed with a unique hex id.
+    """
     raw = Path(hint).name if hint else "document.txt"
     if not raw or raw in {".", ".."}:
         raw = "document.txt"
@@ -21,7 +29,17 @@ def make_document_source(hint: str | None = None) -> str:
 
 
 async def unique_destination(directory: Path, filename: str) -> Path:
-    """Pick a non-colliding path under directory for filename."""
+    """Pick a non-colliding path under a directory for a filename.
+
+    Args:
+        directory: Directory that will hold the file. It is not created here.
+        filename: Requested name. Only the final path component is kept.
+            Missing, ``.``, and ``..`` become ``upload.bin``.
+
+    Returns:
+        ``directory / filename`` when that path is free, otherwise the same
+        stem with a numeric suffix.
+    """
     safe = Path(filename).name or "upload.bin"
     if safe in {".", ".."}:
         safe = "upload.bin"
@@ -43,6 +61,20 @@ def normalize_sources(
     *,
     fallback_hint: str | None = None,
 ) -> list[str]:
+    """Produce one source label per document.
+
+    Args:
+        count: Number of documents.
+        sources: Caller labels. ``None`` generates a label for every document.
+            A blank entry is replaced with a generated label.
+        fallback_hint: File-name hint used when a label must be generated.
+
+    Returns:
+        ``count`` source labels.
+
+    Raises:
+        ValueError: If ``sources`` is provided and its length is not ``count``.
+    """
     if sources is None:
         return [make_document_source(fallback_hint) for _ in range(count)]
     if len(sources) != count:
@@ -53,7 +85,22 @@ def normalize_sources(
 
 
 def merge_ingest_results(results: list[IngestResult]) -> IngestResult:
-    """Combine per-file ingest results into one response."""
+    """Combine per-file ingest results into one response.
+
+    A single result is returned as-is, with ``track_ids`` filled from
+    ``track_id`` when the list is empty. Several results become ``success``
+    only when every file succeeded, ``failure`` when any file failed, and
+    ``pending`` when a file is still pending and none failed.
+
+    Args:
+        results: Per-file results. Must be non-empty.
+
+    Returns:
+        One result whose sources, track ids, and per-file details are combined.
+
+    Raises:
+        ValueError: If ``results`` is empty.
+    """
     if not results:
         raise ValueError("merge_ingest_results requires at least one result")
     if len(results) == 1:

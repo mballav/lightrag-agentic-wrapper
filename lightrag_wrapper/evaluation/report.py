@@ -23,7 +23,16 @@ def comparison_row(
     comparison: QuestionComparison,
     prices: dict[str, dict[str, float]],
 ) -> dict[str, Any]:
-    """One question-level record."""
+    """Build one question-level record for the JSON and CSV reports.
+
+    Args:
+        comparison: Finished comparison, including a possible error.
+        prices: Model price map used to estimate token cost.
+
+    Returns:
+        Answers, winners, latency, retrieval counts, usage, retrieval hits,
+        the agentic plan, judgments, and the error when one was stored.
+    """
     native = comparison.native
     agentic = comparison.agentic
     native_cost = estimate_cost(native.usages, prices) if native else _empty_cost()
@@ -63,7 +72,17 @@ def write_run(
     dataset: str,
     prices: dict[str, dict[str, float]],
 ) -> Path:
-    """Write results.json, results.csv, and report.md. Return the directory."""
+    """Write ``results.json``, ``results.csv``, and ``report.md``.
+
+    Args:
+        comparisons: Finished question comparisons.
+        output_dir: Directory to create and fill.
+        dataset: Dataset name printed in the markdown report.
+        prices: Model price map used for cost columns.
+
+    Returns:
+        ``output_dir``.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     rows = [comparison_row(item, prices) for item in comparisons]
     (output_dir / "results.json").write_text(
@@ -79,7 +98,18 @@ def write_run(
 
 
 def render_report(rows: list[dict[str, Any]], *, dataset: str) -> str:
-    """Human-readable summary of one run."""
+    """Render a human-readable summary of one run.
+
+    A single repeat is one set of metric sections. Several repeats add a
+    pooled section and a section that averages each figure across repeats.
+
+    Args:
+        rows: Question-level records from ``comparison_row``.
+        dataset: Dataset name printed in the header.
+
+    Returns:
+        Markdown report text.
+    """
     answered = [row for row in rows if not row.get("error")]
     groups = _repeat_groups(answered)
     repeat_count = len({int(row.get("repeat") or 1) for row in rows})
@@ -131,7 +161,15 @@ def render_report(rows: list[dict[str, Any]], *, dataset: str) -> str:
 
 
 def _metric_sections(rows: list[dict[str, Any]], *, heading: str) -> list[str]:
-    """Answer quality, retrieval, latency, and cost for one set of rows."""
+    """Build the answer, retrieval, latency, and cost sections for one set of rows.
+
+    Args:
+        rows: Question records included in this summary.
+        heading: Markdown heading prefix, such as ``##`` or ``###``.
+
+    Returns:
+        Markdown lines, including a trailing blank line.
+    """
     native_latency = summarize_latencies(_numbers(rows, "native_latency_s"))
     agentic_latency = summarize_latencies(_numbers(rows, "agentic_latency_s"))
     return [
@@ -159,6 +197,14 @@ def _metric_sections(rows: list[dict[str, Any]], *, heading: str) -> list[str]:
 
 
 def _repeat_groups(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group question records by their repeat index.
+
+    Args:
+        rows: Question records. A missing repeat is treated as 1.
+
+    Returns:
+        One list per repeat, in increasing repeat order.
+    """
     grouped: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         grouped.setdefault(int(row.get("repeat") or 1), []).append(row)
@@ -166,7 +212,14 @@ def _repeat_groups(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
 
 
 def _average_sections(groups: list[list[dict[str, Any]]]) -> list[str]:
-    """Mean of the per-repeat summaries."""
+    """Build the mean of the per-repeat summaries.
+
+    Args:
+        groups: Question records for each repeat.
+
+    Returns:
+        Markdown lines. An empty input says that no repeats completed.
+    """
     present = [group for group in groups if group]
     if not present:
         return ["No completed repeats.", ""]
@@ -195,7 +248,14 @@ def _average_sections(groups: list[list[dict[str, Any]]]) -> list[str]:
 
 
 def _averaged_quality_table(groups: list[list[dict[str, Any]]]) -> str:
-    """Win rates averaged across repeats, then one block per category."""
+    """Render win rates averaged across repeats, then one block per category.
+
+    Args:
+        groups: Question records for each repeat.
+
+    Returns:
+        A markdown table. The overall block comes first.
+    """
     header = "| | " + " | ".join(CRITERIA) + " |"
     separator = "| --- | " + " | ".join("---" for _ in CRITERIA) + " |"
     lines = [header, separator]
@@ -219,6 +279,14 @@ def _averaged_quality_table(groups: list[list[dict[str, Any]]]) -> str:
 
 
 def _count_label(sizes: list[int]) -> str:
+    """Format a question count that may differ across repeats.
+
+    Args:
+        sizes: Number of questions in each repeat.
+
+    Returns:
+        The shared count, ``avg N`` when the sizes differ, or ``0`` when empty.
+    """
     if not sizes:
         return "0"
     if len(set(sizes)) == 1:
@@ -227,12 +295,30 @@ def _count_label(sizes: list[int]) -> str:
 
 
 def _mean(values: list[float]) -> float:
+    """Return the arithmetic mean.
+
+    Args:
+        values: Numbers to average.
+
+    Returns:
+        The mean, or ``0.0`` when ``values`` is empty.
+    """
     if not values:
         return 0.0
     return sum(values) / len(values)
 
 
 def _mean_rate(groups: list[list[dict[str, Any]]], key: str) -> str:
+    """Average a boolean hit rate across repeats.
+
+    Args:
+        groups: Question records for each repeat.
+        key: Boolean field, such as ``native_retrieval_hit``.
+
+    Returns:
+        The mean rate as a percent, or ``not available`` when no repeat has
+        boolean values.
+    """
     rates: list[float] = []
     for group in groups:
         values = _hits(group, key)
@@ -244,6 +330,16 @@ def _mean_rate(groups: list[list[dict[str, Any]]], key: str) -> str:
 
 
 def _mean_latency(groups: list[list[dict[str, Any]]], key: str) -> dict[str, float | None]:
+    """Average each latency summary across repeats.
+
+    Args:
+        groups: Question records for each repeat.
+        key: Latency field, such as ``native_latency_s``.
+
+    Returns:
+        Mean average, P50, and P95. A statistic is ``None`` when no repeat
+        produced a number for it.
+    """
     summaries = [summarize_latencies(_numbers(group, key)) for group in groups]
     averaged: dict[str, float | None] = {}
     for name in ("average", "p50", "p95"):
@@ -253,6 +349,16 @@ def _mean_latency(groups: list[list[dict[str, Any]]], key: str) -> dict[str, flo
 
 
 def _mean_usage_line(label: str, groups: list[list[dict[str, Any]]], key: str) -> str:
+    """Format the mean token and cost totals across repeats.
+
+    Args:
+        label: System name printed at the start of the line.
+        groups: Question records for each repeat.
+        key: Usage field, such as ``native_usage``.
+
+    Returns:
+        One markdown bullet with mean calls, tokens, and costs.
+    """
     totals = [_usage_totals(group, key) for group in groups]
     calls = _mean([item["calls"] for item in totals])
     input_tokens = _mean([item["input_tokens"] for item in totals])
@@ -275,6 +381,16 @@ def _mean_usage_line(label: str, groups: list[list[dict[str, Any]]], key: str) -
 
 
 def _usage_totals(rows: list[dict[str, Any]], key: str) -> dict[str, float | int | bool]:
+    """Sum token and cost fields for one usage column.
+
+    Args:
+        rows: Question records.
+        key: Usage field to sum.
+
+    Returns:
+        Calls, input and output tokens, estimated and actual cost, whether
+        each cost was present, and the row count.
+    """
     estimated = 0.0
     estimated_known = False
     actual = 0.0
@@ -306,6 +422,12 @@ def _usage_totals(rows: list[dict[str, Any]], key: str) -> dict[str, float | int
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Write the flat question table.
+
+    Args:
+        path: CSV path to overwrite.
+        rows: Question records. Nested winner and usage fields are flattened.
+    """
     fieldnames = [
         "id",
         "repeat",
@@ -374,6 +496,15 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def _judgments(comparison: QuestionComparison) -> list[dict[str, Any]]:
+    """Export both presentation-order judgments.
+
+    Args:
+        comparison: Question comparison.
+
+    Returns:
+        One mapping per order with ``agentic_first`` and the criterion
+        details. An unfinished judgment returns an empty list.
+    """
     if comparison.judgment is None:
         return []
     exported: list[dict[str, Any]] = []
@@ -390,29 +521,75 @@ def _judgments(comparison: QuestionComparison) -> list[dict[str, Any]]:
 
 
 def _empty_cost() -> dict[str, float | int | None]:
+    """Return a zero usage record for a system that did not run.
+
+    Returns:
+        The cost mapping produced from no usages and no prices.
+    """
     return estimate_cost([], {})
 
 
 def _numbers(rows: list[dict[str, Any]], key: str) -> list[float]:
+    """Collect numeric values of one field.
+
+    Args:
+        rows: Question records.
+        key: Field that may be missing or non-numeric.
+
+    Returns:
+        The numeric values as floats, in row order.
+    """
     return [float(row[key]) for row in rows if isinstance(row.get(key), (int, float))]
 
 
 def _hits(rows: list[dict[str, Any]], key: str) -> list[bool]:
+    """Collect boolean retrieval-hit values.
+
+    Args:
+        rows: Question records.
+        key: Field that is a bool when the hit could be measured.
+
+    Returns:
+        The boolean values. Missing and non-boolean values are skipped.
+    """
     return [bool(row[key]) for row in rows if isinstance(row.get(key), bool)]
 
 
 def _rate(values: list[bool]) -> str:
+    """Format the share of true values as a percent.
+
+    Args:
+        values: Boolean observations.
+
+    Returns:
+        A percent with one decimal place, or ``not available`` when empty.
+    """
     if not values:
         return "not available"
     return _percent(sum(1 for value in values if value) / len(values))
 
 
 def _percent(value: float) -> str:
+    """Format a fraction from 0 to 1 as a percent.
+
+    Args:
+        value: Fraction, such as a win rate.
+
+    Returns:
+        The percent with one decimal place.
+    """
     return f"{value * 100:.1f}%"
 
 
 def _quality_table(rows: list[dict[str, Any]]) -> str:
-    """Win rates for the whole run, then one block per category."""
+    """Render win rates for the whole run, then one block per category.
+
+    Args:
+        rows: Question records that have judgments.
+
+    Returns:
+        A markdown table. The overall block comes first.
+    """
     header = "| | " + " | ".join(CRITERIA) + " |"
     separator = "| --- | " + " | ".join("---" for _ in CRITERIA) + " |"
     lines = [header, separator]
@@ -431,10 +608,28 @@ def _quality_table(rows: list[dict[str, Any]]) -> str:
 
 
 def _cell(value: str) -> str:
+    """Escape a string for a markdown table cell.
+
+    Args:
+        value: Cell text.
+
+    Returns:
+        The text with pipes escaped and newlines replaced by spaces.
+    """
     return value.replace("|", "\\|").replace("\n", " ")
 
 
 def _latency_line(label: str, summary: dict[str, float | None]) -> str:
+    """Format average, P50, and P95 latency.
+
+    Args:
+        label: System name.
+        summary: Latency summary from ``summarize_latencies`` or its average
+            across repeats.
+
+    Returns:
+        One markdown bullet.
+    """
     return (
         f"- {label}: average {_seconds(summary['average'])}, "
         f"P50 {_seconds(summary['p50'])}, P95 {_seconds(summary['p95'])}"
@@ -442,12 +637,31 @@ def _latency_line(label: str, summary: dict[str, float | None]) -> str:
 
 
 def _seconds(value: float | None) -> str:
+    """Format a latency in seconds.
+
+    Args:
+        value: Seconds, or ``None`` when the statistic is missing.
+
+    Returns:
+        Three decimal places, or ``n/a``.
+    """
     if value is None:
         return "n/a"
     return f"{value:.3f}"
 
 
 def _usage_line(label: str, rows: list[dict[str, Any]], key: str) -> str:
+    """Format pooled token and cost totals for one system.
+
+    Args:
+        label: System name.
+        rows: Question records.
+        key: Usage field to sum.
+
+    Returns:
+        One markdown bullet. Estimated and actual cost say they are missing
+        when no row reported them.
+    """
     input_tokens = 0
     output_tokens = 0
     estimated = 0.0
@@ -478,6 +692,14 @@ def _usage_line(label: str, rows: list[dict[str, Any]], key: str) -> str:
 
 
 def _examples(rows: list[dict[str, Any]]) -> list[str]:
+    """List up to two example questions for each outcome heading.
+
+    Args:
+        rows: Completed question records.
+
+    Returns:
+        Markdown lines for agentic wins, native wins, and short answers.
+    """
     groups = {
         "Agentic win": [row for row in rows if (row.get("winners") or {}).get("Overall") == "agentic"],
         "Native win": [row for row in rows if (row.get("winners") or {}).get("Overall") == "native"],
@@ -498,6 +720,14 @@ def _examples(rows: list[dict[str, Any]]) -> list[str]:
 
 
 def _poor(row: dict[str, Any]) -> bool:
+    """Report whether both answers are too short to be useful examples.
+
+    Args:
+        row: Question record.
+
+    Returns:
+        ``True`` when both answers have fewer than 40 non-space characters.
+    """
     native = (row.get("native_answer") or "").strip()
     agentic = (row.get("agentic_answer") or "").strip()
     return len(native) < 40 and len(agentic) < 40

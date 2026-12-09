@@ -9,10 +9,17 @@ DEFAULT_PRICES_PATH = Path(__file__).with_name("openai_prices.json")
 
 
 def load_prices(path: str | Path | None = None) -> dict[str, dict[str, float]]:
-    """Read ``{"model": {"input": number, "output": number}}``.
+    """Read model prices in currency units per one million tokens.
 
+    The file shape is ``{"model": {"input": number, "output": number}}``.
     ``None`` loads the bundled OpenAI price file. A path that does not exist
-    means no prices.
+    means no prices. Entries without both numbers are skipped.
+
+    Args:
+        path: Price JSON file. ``None`` uses the bundled file.
+
+    Returns:
+        Model name to its input and output prices.
     """
     file = DEFAULT_PRICES_PATH if path is None else Path(path)
     if not file.is_file():
