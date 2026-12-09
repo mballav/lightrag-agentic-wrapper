@@ -236,4 +236,5 @@ scatchpad/**
 benchmark/Eval*
 !benchmark/2026*
 !benchmark/2026*/times.log
-
+pypi/**/*.*
+pypi/
